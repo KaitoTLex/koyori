@@ -1,0 +1,24 @@
+# Example references only. Use `routes` for an entirely offline preview.
+[gateways.router]
+kind = "openrouter"
+key = { env = "OPENROUTER_API_KEY" }
+[gateways.router.models."openai/gpt-5"]
+
+[gateways.bifrost]
+kind = "bifrost"
+base = "https://gateway.example.invalid/prefix"
+key = { env = "BIFROST_VIRTUAL_KEY" }
+# Add only deployment-confirmed relative list_path and health_path here.
+[gateways.bifrost.models."openai/gpt-5"]
+
+[gateways.kaoshung]
+kind = "chat"
+base = "http://127.0.0.1:8090/v1"
+timeout_ms = 1800000
+idle_ms = 600000
+[gateways.kaoshung.models."Qwen3.8-Flash-Next-Uncensored-exl3-5bpw"]
+context = 131072
+output = 32768
+tools = true
+reasoning = true
+images = true

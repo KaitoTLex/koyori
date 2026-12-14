@@ -1,0 +1,1257 @@
+//! One active (App, Store) pair in the event loop. Parked pairs retain
+//! their own protocol state, review queue, editor and thread lease. Threads
+//! may live in different projects, and subagent threads hang under the
+//! thread that dispatched them, as in T3 Code.
+use super::*;
+use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as M};
+use input::{Job, Lane};
+use ratatui::{Frame, layout::Rect, style::Style, text::Line};
+use serde_json::{Value, json};
+use side::{Glyph, Pane, Side};
+use std::mem::swap;
+
+struct Parked {
+    number: usize,
+    app: App,
+    db: Store,
+}
+#[derive(Clone, Copy)]
+struct Split {
+    first: usize,
+    second: usize,
+    vertical: bool,
+}
+pub struct Deck<'a> {
+    session: &'a str,
+    state: PathBuf,
+    /// --checkpoints and --include-untracked, for other projects' checkouts.
+    checkpoints: (bool, bool),
+    active: usize,
+    parked: Vec<Parked>,
+    split: Option<Split>,
+    pub side: Side,
+    /// Inbox cards of projects other than the open thread's.
+    elsewhere: Vec<(PathBuf, Vec<engine::board::Card>)>,
+    polled: Option<Instant>,
+    /// The inbox as last drawn, for keys in the left pane.
+    inbox: Vec<side::InboxRow>,
+}
+
+/// A new thread like `source`: same project, trust, agent, model and lane.
+fn fresh(source: &App) -> App {
+    let mut app = App {
+        route: source.route,
+        gateway: source.gateway.clone(),
+        model: source.model.clone(),
+        agent: source.agent.clone(),
+        lane: if source.lane == Lane::Docs {
+            Lane::Build
+        } else {
+            source.lane
+        },
+        options: source.options.clone(),
+        rules: source.rules.clone(),
+        embedded: source.embedded,
+        state: source.state.clone(),
+        vim: source.vim,
+        project: source.project.clone(),
+        ..Default::default()
+    };
+    app.focus_composer();
+    app
+}
+fn pump(app: &mut App, db: &mut Store, tick: bool) -> Result<bool> {
+    let mut dirty = app.poll_terminal() | app.poll_catalog();
+    if app.run.is_some() {
+        app.advance(db)?;
+        dirty = true;
+    } else if db.live() && tick {
+        db.advance(&engine::Fake)?;
+        dirty = true;
+    }
+    if !db.live() && db.checkpoint == "pending" {
+        if let Err(e) = db.capture("after") {
+            app.notice = e.to_string();
+        }
+        dirty = true;
+    }
+    Ok(dirty)
+}
+/// A failed subagent moves to the next ready agent in boot order.
+fn retry(a: &mut App, d: &Store, cfg: &config::Config) -> bool {
+    if a.task.is_none() {
+        return false;
+    }
+    if !a.tried.contains(&a.agent) {
+        a.tried.push(a.agent.clone());
+    }
+    let Some(next) = roster::pool(cfg)
+        .into_iter()
+        .find(|x| !a.tried.contains(&x.name))
+    else {
+        return false;
+    };
+    let g = next.gateway(cfg);
+    // A thread whose session belongs to another CLI can't change agents.
+    if input::session_key(next.provider(), g.as_ref(), next.model.as_ref(), cfg)
+        .is_some_and(|k| d.native(&k).is_err())
+    {
+        return false;
+    }
+    // A subagent's permission ceiling (skip_set) carries over.
+    a.assign(&next, cfg);
+    a.notice = format!("Retrying with {}", next.name);
+    true
+}
+/// An agent's answer without koyori's own marker lines.
+fn answer(t: &engine::Turn) -> String {
+    let mut out = String::new();
+    for (i, line) in t.answer.lines().enumerate() {
+        let marker = (i == 0 && line.contains(" · "))
+            || ["Tool ", "Approval ", "Allowed once ", "Declined "]
+                .iter()
+                .any(|p| line.starts_with(p))
+            || line.ends_with(" out") && line.contains(" in / ");
+        if !marker {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    let trimmed = out.trim();
+    let mut end = trimmed.len().min(65536);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+impl<'a> Deck<'a> {
+    pub fn open(
+        session: &'a str,
+        app: &App,
+        db: &Store,
+        cfg: &config::Config,
+        checkpoints: (bool, bool),
+    ) -> Result<Self> {
+        let mut deck = Self {
+            session,
+            state: app.state.clone(),
+            checkpoints,
+            active: 1,
+            parked: vec![],
+            split: None,
+            side: Side::default(),
+            elsewhere: vec![],
+            polled: None,
+            inbox: vec![],
+        };
+        let here = db.root().map(Path::to_path_buf);
+        for (project, number) in db.session_threads(session)? {
+            let path = PathBuf::from(&project);
+            let other = if Some(&path) == here.as_ref() {
+                match db.sibling(session, number, false)? {
+                    Some(s) => s,
+                    None => continue,
+                }
+            } else if path.is_dir() {
+                match deck.store_in(&path, number, db) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            let mut restored = fresh(app);
+            restored.skip_set = None;
+            if Some(&path) != here.as_ref() {
+                restored.rules = gates::Rules::load(&path).unwrap_or_default();
+                restored.options = harness::trusted(&deck.state, &path).then(|| cfg.claude.clone());
+            }
+            restored.project = path;
+            restored.recover_work(&other)?;
+            restored.load(&other, cfg)?;
+            restored.refresh_skip(cfg);
+            restored.focus_composer();
+            deck.parked.push(Parked {
+                number,
+                app: restored,
+                db: other,
+            });
+        }
+        // Depth follows the parent chain, which is only known once all are open.
+        for i in 0..deck.parked.len() {
+            let mut depth = 0;
+            let mut at = deck.parked[i].app.parent;
+            while let Some(n) = at
+                && depth < 8
+            {
+                depth += 1;
+                at = deck
+                    .parked
+                    .iter()
+                    .find(|p| p.number == n)
+                    .and_then(|p| p.app.parent);
+            }
+            deck.parked[i].app.depth = depth;
+        }
+        Ok(deck)
+    }
+    /// A store for thread `number` in `root`, sharing a held checkout lease.
+    fn store_in(&self, root: &Path, number: usize, db: &Store) -> Result<Store> {
+        if db.root() == Some(root) {
+            return db
+                .sibling(self.session, number, true)?
+                .context("thread unavailable");
+        }
+        if let Some(p) = self.parked.iter().find(|p| p.db.root() == Some(root)) {
+            return p
+                .db
+                .sibling(self.session, number, true)?
+                .context("thread unavailable");
+        }
+        Store::open_elsewhere(
+            &self.state,
+            root,
+            self.session,
+            number,
+            self.checkpoints.0,
+            self.checkpoints.1,
+        )
+    }
+    fn numbers(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .parked
+            .iter()
+            .map(|p| p.number)
+            .chain([self.active])
+            .collect();
+        v.sort_unstable();
+        v
+    }
+    fn next_number(&self) -> usize {
+        self.numbers().last().copied().unwrap_or(1) + 1
+    }
+    fn pair<'b>(
+        &'b mut self,
+        n: usize,
+        app: &'b mut App,
+        db: &'b mut Store,
+    ) -> Option<(&'b mut App, &'b mut Store)> {
+        if n == self.active {
+            Some((app, db))
+        } else {
+            self.parked
+                .iter_mut()
+                .find(|p| p.number == n)
+                .map(|p| (&mut p.app, &mut p.db))
+        }
+    }
+    pub fn advance(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        tick: bool,
+        cfg: &config::Config,
+    ) -> Result<bool> {
+        let mut dirty = pump(app, db, tick)?;
+        for p in &mut self.parked {
+            let before = (p.db.live(), p.app.approvals());
+            dirty |= pump(&mut p.app, &mut p.db, tick)?;
+            p.app.unread |= before != (p.db.live(), p.app.approvals());
+        }
+        dirty |= self.schedule(app, db, cfg);
+        if self
+            .polled
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+        {
+            self.poll_boards(app);
+        }
+        Ok(dirty)
+    }
+    /// Finish subagent jobs, retry failures elsewhere, start queued ones.
+    fn schedule(&mut self, app: &mut App, db: &mut Store, cfg: &config::Config) -> bool {
+        let mut changed = false;
+        let mut running = 0;
+        for n in self.numbers() {
+            let Some((a, d)) = self.pair(n, app, db) else {
+                continue;
+            };
+            if a.job == Job::Running && a.run.is_none() && !d.live() {
+                let state = d.history().last().map(|t| t.state.clone());
+                a.job = match state.as_deref() {
+                    Some("completed") => Job::Done,
+                    Some("failed") if retry(a, d, cfg) => Job::Queued,
+                    Some("failed") => Job::Failed,
+                    _ => Job::Stopped,
+                };
+                a.unread = true;
+                let _ = a.save_meta(d);
+                changed = true;
+            }
+            running += usize::from(a.job == Job::Running);
+        }
+        for n in self.numbers() {
+            if running >= cfg.max_subagents {
+                break;
+            }
+            let Some((a, d)) = self.pair(n, app, db) else {
+                continue;
+            };
+            if a.job != Job::Queued || d.live() {
+                continue;
+            }
+            a.job = Job::Running;
+            if let Err(e) = a.begin(d, cfg) {
+                a.notice = e.to_string();
+                a.job = if retry(a, d, cfg) {
+                    Job::Queued
+                } else {
+                    Job::Failed
+                };
+            }
+            let _ = a.save_meta(d);
+            running += 1;
+            changed = true;
+        }
+        changed
+    }
+    fn poll_boards(&mut self, app: &App) {
+        self.polled = Some(Instant::now());
+        self.elsewhere.clear();
+        for p in &self.parked {
+            if p.app.project == app.project || self.elsewhere.iter().any(|e| e.0 == p.app.project) {
+                continue;
+            }
+            if let Ok(b) = p.db.board() {
+                self.elsewhere.push((p.app.project.clone(), b.inbox));
+            }
+        }
+    }
+    /// Start a subagent thread under `parent`.
+    pub fn spawn(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        cfg: &config::Config,
+        parent: usize,
+        agent: &roster::Agent,
+        task: &str,
+    ) -> Result<(usize, String)> {
+        ensure!(self.parked.len() + 1 < 32, "32 threads open");
+        ensure!(!task.trim().is_empty(), "empty task");
+        let number = self.next_number();
+        let session = self.session;
+        let (pa, pd) = self.pair(parent, app, db).context("parent thread gone")?;
+        pa.refresh_skip(cfg);
+        let mut child = fresh(pa);
+        child.assign(agent, cfg);
+        // Never more permission than the parent.
+        child.skip_set = Some(child.skip && pa.skip);
+        child.skip = child.skip && pa.skip;
+        child.lane = Lane::Build;
+        child.parent = Some(parent);
+        child.task = Some(task.trim().to_owned());
+        child.job = Job::Queued;
+        child.depth = pa.depth + 1;
+        let mut store = pd
+            .sibling(session, number, true)?
+            .context("thread unavailable")?;
+        child.save_meta(&mut store)?;
+        let thread = store.thread.clone();
+        self.parked.push(Parked {
+            number,
+            app: child,
+            db: store,
+        });
+        Ok((number, thread))
+    }
+    /// The pool agent with the fewest queued or running subagents; boot order breaks ties.
+    fn least_busy(&self, app: &App, pool: &[roster::Agent]) -> Option<roster::Agent> {
+        let busy = |name: &str| {
+            self.parked
+                .iter()
+                .map(|p| &p.app)
+                .chain(std::iter::once(app))
+                .filter(|a| a.job.waiting() && a.agent == name)
+                .count()
+        };
+        pool.iter().min_by_key(|a| busy(&a.name)).cloned()
+    }
+    /// `@agent task` from the prompt.
+    fn dispatch(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        cfg: &config::Config,
+        jobs: Vec<(String, String)>,
+    ) -> Result<()> {
+        let pool = roster::pool(cfg);
+        let mut started = vec![];
+        for (name, task) in jobs {
+            let agent = if name == "any" {
+                self.least_busy(app, &pool)
+                    .context("No agent is ready · /agents")?
+            } else {
+                roster::find(cfg, &name).with_context(|| format!("No agent @{name}"))?
+            };
+            let (n, _) = self.spawn(app, db, cfg, self.active, &agent, &task)?;
+            started.push(format!("#{n} {}", agent.name));
+        }
+        app.notice = format!("Dispatched {} · space h shows them", started.join(", "));
+        Ok(())
+    }
+    /// The `delegate` tool: tasks from an agent in thread `parent`.
+    pub fn delegate(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        cfg: &config::Config,
+        parent: &str,
+        tasks: &[(Option<String>, String)],
+    ) -> std::result::Result<Value, &'static str> {
+        let n = self.number_of(parent, db).ok_or("not_found")?;
+        let depth = self
+            .pair(n, app, db)
+            .map(|(a, _)| a.depth)
+            .ok_or("not_found")?;
+        if depth >= 2 || !cfg.delegate {
+            return Err("forbidden");
+        }
+        if self.parked.len() + tasks.len() >= 32 {
+            return Err("busy");
+        }
+        let pool = roster::pool(cfg);
+        for (name, _) in tasks {
+            match name {
+                Some(name) if !roster::find(cfg, name).is_some_and(|a| a.enabled) => {
+                    return Err("unknown_agent");
+                }
+                None if pool.is_empty() => return Err("no_agent"),
+                _ => (),
+            }
+        }
+        let mut children = vec![];
+        for (name, task) in tasks {
+            let agent = match name {
+                Some(name) => roster::find(cfg, name).ok_or("unknown_agent")?,
+                None => self.least_busy(app, &pool).ok_or("no_agent")?,
+            };
+            let (tab, thread) = self
+                .spawn(app, db, cfg, n, &agent, task)
+                .map_err(|_| "busy")?;
+            children.push(json!({"thread":thread,"tab":tab,"agent":agent.name,"state":"queued"}));
+        }
+        Ok(json!({ "children": children }))
+    }
+    /// A subagent's state and answer for the `delegate` tool.
+    pub fn result(&mut self, app: &mut App, db: &mut Store, thread: &str) -> Option<Value> {
+        let n = self.number_of(thread, db)?;
+        let (a, d) = self.pair(n, app, db)?;
+        let last = d.history().last();
+        let state = match a.job {
+            Job::Queued => "queued",
+            Job::Running => "running",
+            Job::Done => "completed",
+            Job::Failed => "failed",
+            Job::Stopped => "interrupted",
+            Job::None => last.map_or("queued", |t| match t.state.as_str() {
+                "running" => "running",
+                "completed" => "completed",
+                "failed" => "failed",
+                _ => "interrupted",
+            }),
+        };
+        let error = (state == "failed").then(|| {
+            last.map(|t| t.answer.lines().last().unwrap_or_default().to_owned())
+                .unwrap_or_else(|| a.notice.clone())
+        });
+        Some(json!({
+            "thread": thread,
+            "tab": n,
+            "agent": if a.agent.is_empty() { a.route.name().to_owned() } else { a.agent.clone() },
+            "state": state,
+            "answer": last.map(answer).unwrap_or_default(),
+            "error": error,
+            "approvals": a.approvals(),
+        }))
+    }
+    /// Nesting depth of a thread, for the delegate tool.
+    pub fn depth(&mut self, thread: &str, app: &mut App, db: &mut Store) -> Option<usize> {
+        let n = self.number_of(thread, db)?;
+        self.pair(n, app, db).map(|(a, _)| a.depth)
+    }
+    fn number_of(&self, thread: &str, db: &Store) -> Option<usize> {
+        if db.thread == thread {
+            return Some(self.active);
+        }
+        self.parked
+            .iter()
+            .find(|p| p.db.thread == thread)
+            .map(|p| p.number)
+    }
+    /// Stop a thread's subagents, and theirs.
+    fn stop_family(&mut self, parent: usize, app: &mut App, db: &mut Store, depth: usize) {
+        let kids: Vec<usize> = self
+            .parked
+            .iter()
+            .filter(|p| p.app.parent == Some(parent))
+            .map(|p| p.number)
+            .collect();
+        for k in kids {
+            if let Some((a, d)) = self.pair(k, app, db) {
+                if a.job.waiting() {
+                    a.job = Job::Stopped;
+                }
+                a.run = None;
+                if d.live() {
+                    let _ = d.interrupt();
+                }
+                let _ = a.save_meta(d);
+            }
+            if depth < 8 {
+                self.stop_family(k, app, db, depth + 1);
+            }
+        }
+    }
+    fn focus(&mut self, n: usize, app: &mut App, db: &mut Store, keep_mode: bool) {
+        if let Some(p) = self.parked.iter_mut().find(|p| p.number == n) {
+            // These belong to the terminal, not a conversation.
+            app.bridge.invalidate_edit();
+            swap(&mut app.editor, &mut p.app.editor);
+            swap(&mut app.bridge, &mut p.app.bridge);
+            swap(&mut app.generation, &mut p.app.generation);
+            swap(&mut app.config_error, &mut p.app.config_error);
+            swap(&mut app.width, &mut p.app.width);
+            let mode = app.mode;
+            swap(app, &mut p.app);
+            // Moving between threads keeps reading or typing, as Vim keeps Normal.
+            if keep_mode
+                && matches!(mode, Mode::Normal | Mode::Draft)
+                && matches!(app.mode, Mode::Normal | Mode::Draft)
+            {
+                app.mode = mode;
+            }
+            app.unread = false;
+            swap(db, &mut p.db);
+            swap(&mut self.active, &mut p.number);
+            // Files, the shell and diffs follow the open thread's project.
+            if !app.project.as_os_str().is_empty()
+                && env::current_dir().ok().as_ref() != Some(&app.project)
+                && let Err(e) = env::set_current_dir(&app.project)
+            {
+                app.notice = format!("{}: {e}", app.project.display());
+            }
+            self.polled = None;
+        }
+    }
+    pub fn apply(&mut self, app: &mut App, db: &mut Store, cfg: &config::Config) -> Result<()> {
+        use Action::*;
+        // Trust is per project, so one answer covers that project's threads.
+        if let Some(o) = &app.options {
+            for p in &mut self.parked {
+                if p.app.project == app.project {
+                    p.app.options.get_or_insert_with(|| o.clone());
+                }
+            }
+        }
+        let spawns = std::mem::take(&mut app.spawns);
+        if !spawns.is_empty() {
+            self.dispatch(app, db, cfg, spawns)?;
+        }
+        if std::mem::take(&mut app.cascade) {
+            self.stop_family(self.active, app, db, 0);
+        }
+        let Some(action) = app.window.take() else {
+            return Ok(());
+        };
+        match action {
+            PaneLeft | PaneRight | PaneUp | PaneDown | Sidebar => {
+                self.pane(action, app);
+                return Ok(());
+            }
+            ClearInbox => {
+                let mut n = db.clear_inbox()?;
+                let mut seen = vec![app.project.clone()];
+                for p in &mut self.parked {
+                    if !seen.contains(&p.app.project) {
+                        seen.push(p.app.project.clone());
+                        n += p.db.clear_inbox()?;
+                    }
+                }
+                app.board.refresh(db)?;
+                self.polled = None;
+                app.notice = if n == 0 {
+                    "Nothing to clear · gates and proposals wait for your decision".into()
+                } else {
+                    format!("Cleared {n} from the inbox")
+                };
+                return Ok(());
+            }
+            Project => {
+                let path = app.open.take().context("No project")?;
+                return self.open_project(app, db, cfg, &path);
+            }
+            _ => (),
+        }
+        let count = self.parked.len() + 1;
+        let n = match action {
+            NewTab | Vertical | Horizontal | Handoff => {
+                ensure!(count < 32, "32 threads open");
+                let mut target = fresh(app);
+                if let Some((route, gateway, model)) = app.carry.take() {
+                    target.route = route;
+                    target.gateway = gateway;
+                    target.model = model;
+                    target.agent.clear();
+                }
+                if let Some(a) = app.carry_agent.take() {
+                    target.agent = a.name.clone();
+                }
+                target.refresh_skip(cfg);
+                if action == Handoff {
+                    ensure!(!db.live() && !db.held()?, "Finish turn and gates first");
+                    let t = db.history().last().context("No turn to hand off")?;
+                    let excerpt = |text: &str| {
+                        let mut chars = text.chars().filter(|c| !c.is_control() || *c == '\n');
+                        let mut part = chars.by_ref().take(4000).collect::<String>();
+                        if chars.next().is_some() {
+                            part.push_str(" [truncated]");
+                        }
+                        part
+                    };
+                    target.route = Provider::Fake;
+                    target.gateway = None;
+                    target.paste(format!(
+                        "Handoff from tab {} ({})\nPrompt: {}\nTranscript: {}\nNext: ",
+                        self.active,
+                        t.state,
+                        excerpt(&t.prompt),
+                        excerpt(&t.answer)
+                    ));
+                    target.notice = "Draft only · review before sending".into();
+                }
+                let number = self.next_number();
+                let mut next = self.store_in(&app.project.clone(), number, db)?;
+                target.save_meta(&mut next)?;
+                self.parked.push(Parked {
+                    number,
+                    app: target,
+                    db: next,
+                });
+                self.split = matches!(action, Vertical | Horizontal).then_some(Split {
+                    first: self.active,
+                    second: number,
+                    vertical: action == Vertical,
+                });
+                number
+            }
+            NextTab | PrevTab => {
+                let all = self.numbers();
+                let i = all.iter().position(|n| *n == self.active).unwrap_or(0);
+                let k = all.len();
+                all[if action == NextTab {
+                    (i + 1) % k
+                } else {
+                    (i + k - 1) % k
+                }]
+            }
+            LeftPane | RightPane | Above | Below => {
+                let s = self.split.context("No split")?;
+                ensure!(
+                    s.vertical == matches!(action, LeftPane | RightPane),
+                    "No neighbor"
+                );
+                if matches!(action, LeftPane | Above) {
+                    s.first
+                } else {
+                    s.second
+                }
+            }
+            CloseView => {
+                let s = self.split.take().context("Single view")?;
+                if self.active == s.first {
+                    s.second
+                } else {
+                    s.first
+                }
+            }
+            Equal => self.active,
+            _ => unreachable!(),
+        };
+        if self.split.is_some_and(|s| n != s.first && n != s.second) {
+            self.split = None;
+        }
+        // A handoff is a draft to edit, so it always opens in the prompt.
+        self.focus(n, app, db, action != Handoff);
+        Ok(())
+    }
+    fn open_project(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        cfg: &config::Config,
+        path: &Path,
+    ) -> Result<()> {
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("No folder {}", path.display()))?;
+        ensure!(root.is_dir(), "{} isn't a folder", root.display());
+        if app.project == root {
+            app.notice = "Already here · /new opens another thread".into();
+            return Ok(());
+        }
+        if let Some(n) = self
+            .parked
+            .iter()
+            .filter(|p| p.app.project == root)
+            .map(|p| p.number)
+            .max()
+        {
+            self.focus(n, app, db, true);
+            return Ok(());
+        }
+        ensure!(self.parked.len() + 1 < 32, "32 threads open");
+        let number = self.next_number();
+        let mut store = self.store_in(&root, number, db)?;
+        let mut target = fresh(app);
+        target.rules = gates::Rules::load(&root)?;
+        target.options = harness::trusted(&self.state, &root).then(|| cfg.claude.clone());
+        let trusted = target.options.is_some();
+        target.project = root.clone();
+        target.save_meta(&mut store)?;
+        self.parked.push(Parked {
+            number,
+            app: target,
+            db: store,
+        });
+        self.split = None;
+        self.focus(number, app, db, true);
+        app.notice = format!(
+            "Opened {}{}",
+            harness::short(&root),
+            if trusted {
+                ""
+            } else {
+                " · the agent asks to trust it first"
+            }
+        );
+        Ok(())
+    }
+    fn pane(&mut self, action: Action, app: &mut App) {
+        use Action::*;
+        let first_thread = self
+            .side
+            .targets
+            .iter()
+            .position(|t| matches!(t, side::Target::Thread(_)))
+            .unwrap_or(0);
+        let s = &mut self.side;
+        match (action, s.focus) {
+            (Sidebar, _) => {
+                s.shown ^= true;
+                s.go(Pane::Center, app);
+                app.notice = if s.shown {
+                    "Side panes on (when there is room)".into()
+                } else {
+                    "Side panes off · space h/l still opens them".into()
+                };
+            }
+            (PaneLeft, Pane::Right) | (PaneRight, Pane::Left) => s.go(Pane::Center, app),
+            (PaneLeft, _) => {
+                s.go(Pane::Left, app);
+                s.cursor = 0;
+            }
+            (PaneRight, _) => s.go(Pane::Right, app),
+            (PaneUp, Pane::Center) => {
+                app.cancel();
+                app.mode = Mode::Normal;
+            }
+            (PaneDown, Pane::Center) => app.focus_composer(),
+            (PaneUp, Pane::Left) => s.cursor = 0,
+            (PaneDown, Pane::Left) => s.cursor = first_thread,
+            (PaneUp, Pane::Right) => s.section = s.section.saturating_sub(1),
+            (PaneDown, Pane::Right) => s.section += 1,
+            _ => (),
+        }
+    }
+    /// Keys while a side pane has focus; false hands the key to the App.
+    pub fn side_key(&mut self, k: KeyEvent, app: &mut App, db: &mut Store) -> Result<bool> {
+        if !(k.modifiers - M::SHIFT).is_empty() || !app.pending.is_empty() {
+            return Ok(false);
+        }
+        match self.side.focus {
+            Pane::Center => return Ok(false),
+            Pane::Left => {
+                let n = self.side.targets.len();
+                match k.code {
+                    Char('j') | Down => {
+                        self.side.cursor = (self.side.cursor + 1).min(n.saturating_sub(1))
+                    }
+                    Char('k') | Up => self.side.cursor = self.side.cursor.saturating_sub(1),
+                    Char('g') | Home => self.side.cursor = 0,
+                    Char('G') | End => self.side.cursor = n.saturating_sub(1),
+                    Esc | Char('l') | Right | Char('q') => self.side.go(Pane::Center, app),
+                    Char('h') | Left => (),
+                    Enter | Char('o') => self.activate(app, db)?,
+                    Char('p') => self.paste_result(app, db)?,
+                    Char('x') => self.stop_selected(app, db)?,
+                    Char('d') => self.dismiss(app, db)?,
+                    _ => return Ok(false),
+                }
+            }
+            Pane::Right => match k.code {
+                Char('j') | Down => self.side.section += 1,
+                Char('k') | Up => self.side.section = self.side.section.saturating_sub(1),
+                Enter | Char('o') | Tab => {
+                    if let Some(name) = self.side.targets_right.get(self.side.section)
+                        && !self.side.folded.remove(name)
+                    {
+                        self.side.folded.insert(name);
+                    }
+                }
+                Esc | Char('h') | Left | Char('q') => self.side.go(Pane::Center, app),
+                Char('l') | Right => (),
+                _ => return Ok(false),
+            },
+        }
+        Ok(true)
+    }
+    fn selected_thread(&self) -> Option<usize> {
+        match self.side.selected()? {
+            side::Target::Thread(n) => Some(*n),
+            side::Target::Inbox(i) => self.inbox.get(*i)?.number,
+        }
+    }
+    fn activate(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        let kind = match self.side.selected() {
+            Some(side::Target::Inbox(i)) => self.inbox.get(*i).map(|r| r.kind),
+            _ => None,
+        };
+        let Some(n) = self.selected_thread() else {
+            return Ok(());
+        };
+        if n != self.active {
+            self.focus(n, app, db, false);
+        }
+        self.side.go(Pane::Center, app);
+        match kind {
+            Some(side::Kind::Approval) if app.front().is_some() => {
+                app.mode = Mode::Normal;
+                let cfg = config::Config::default();
+                app.dispatch(Action::ReviewRequest, &cfg, db)?;
+            }
+            Some(side::Kind::Gate | side::Kind::Proposal) => {
+                app.board.open(Action::Inbox);
+                app.previous = Mode::Normal;
+                app.mode = Mode::Board;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn paste_result(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        let n = self.selected_thread().context("Pick a subagent")?;
+        let (parent, text) = {
+            let (a, d) = self.pair(n, app, db).context("thread gone")?;
+            let parent = a
+                .parent
+                .context("Not a subagent · p pastes a subagent's result")?;
+            let t = d.history().last().context("No result yet")?;
+            ensure!(t.state != "running", "#{n} is still working");
+            let who = if a.agent.is_empty() {
+                a.route.label().to_owned()
+            } else {
+                a.agent.clone()
+            };
+            (
+                parent,
+                format!("Result from #{n} ({who}):\n{}\n", answer(t)),
+            )
+        };
+        let (pa, _) = self.pair(parent, app, db).context("parent gone")?;
+        ensure!(
+            pa.draft.text().is_empty(),
+            "#{parent}'s prompt has a draft · send or clear it first"
+        );
+        pa.paste(text);
+        pa.volatile = true;
+        app.notice = format!("Pasted #{n}'s result into #{parent}'s prompt");
+        Ok(())
+    }
+    fn stop_selected(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        let n = self.selected_thread().context("Pick a thread")?;
+        let (a, d) = self.pair(n, app, db).context("thread gone")?;
+        if a.job.waiting() {
+            a.job = Job::Stopped;
+        }
+        a.run = None;
+        if d.live() {
+            d.interrupt()?;
+        }
+        a.save_meta(d)?;
+        self.stop_family(n, app, db, 0);
+        app.notice = format!("Stopped #{n} and its subagents");
+        Ok(())
+    }
+    fn dismiss(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        let Some(side::Target::Inbox(i)) = self.side.selected().cloned() else {
+            return Ok(());
+        };
+        let row = self.inbox.get(i).context("gone")?;
+        let (id, project) = row
+            .card
+            .clone()
+            .context("Approvals need an answer · enter reviews it")?;
+        ensure!(
+            matches!(row.kind, side::Kind::Done | side::Kind::Failed),
+            "Gates and proposals need a decision · enter opens it"
+        );
+        if project == app.project {
+            db.dismiss(id)?;
+            app.board.refresh(db)?;
+        } else if let Some(p) = self.parked.iter_mut().find(|p| p.app.project == project) {
+            p.db.dismiss(id)?;
+        }
+        self.polled = None;
+        Ok(())
+    }
+    fn visible(&self, app: &App, width: u16, height: u16) -> Option<Split> {
+        self.split.filter(|s| {
+            matches!(app.mode, Mode::Normal | Mode::Draft)
+                && width >= if s.vertical { 96 } else { 60 }
+                && height >= if s.vertical { 12 } else { 26 }
+        })
+    }
+    pub fn describe(&self, app: &mut App, height: u16) {
+        app.other_running = self.parked.iter().filter(|p| p.db.live()).count();
+        app.tab = self.active;
+        app.total_pending =
+            app.approvals() + self.parked.iter().map(|p| p.app.approvals()).sum::<usize>();
+        app.tabs = self.parked.len() + 1;
+        app.notifications = self.parked.iter().filter(|p| p.app.unread).count();
+        let center = self
+            .side
+            .layout(Rect::new(0, 0, app.width, height), self.split.is_some())
+            .1
+            .width;
+        app.visible = 1 + usize::from(self.visible(app, center, height).is_some());
+        // The one background thread worth mentioning, if any.
+        app.attention = self
+            .parked
+            .iter()
+            .find(|p| p.app.approvals() > 0)
+            .map(|p| format!("#{} needs review", p.number))
+            .or_else(|| {
+                self.parked.iter().find(|p| p.app.unread).map(|p| {
+                    let state =
+                        p.db.history()
+                            .last()
+                            .map_or("updated", |t| t.state.as_str());
+                    format!("#{} {state}", p.number)
+                })
+            })
+            .unwrap_or_default();
+    }
+    pub fn target(&mut self, thread: &str) -> Option<(&App, &mut Store)> {
+        self.parked
+            .iter_mut()
+            .find(|p| p.db.thread == thread)
+            .map(|p| (&p.app, &mut p.db))
+    }
+    pub fn requests(&self, a: &App, db: &Store) -> Vec<serde_json::Value> {
+        let mut rows = vec![];
+        for (app, d, tab) in self
+            .parked
+            .iter()
+            .map(|p| (&p.app, &p.db, p.number))
+            .chain(std::iter::once((a, db, self.active)))
+        {
+            if let Some(run) = &app.run {
+                for req in &run.requests {
+                    rows.push(json!({"kind":"Approval","id":req.id,"thread":d.thread,"tab":tab,"turn":d.history().last().map(|t|&t.id),"review":"local only","allowed":[]}));
+                }
+            }
+        }
+        rows
+    }
+    pub fn status(&self) -> serde_json::Value {
+        json!(self.parked.iter().map(|p|json!({"tab":p.number,"thread":p.db.thread,"running":p.db.live(),"approvals":p.app.approvals(),"last":p.db.history().last().map(|t|&t.state),"parent":p.app.parent,"agent":p.app.agent,"job":p.app.job,"project":p.app.project})).collect::<Vec<_>>())
+    }
+    fn rows(&self, app: &App, db: &Store) -> Vec<side::ThreadRow> {
+        let mut out: Vec<side::ThreadRow> = self
+            .parked
+            .iter()
+            .map(|p| (p.number, &p.app, &p.db))
+            .chain(std::iter::once((self.active, app, db)))
+            .map(|(number, a, d)| {
+                let title = d
+                    .history()
+                    .first()
+                    .map(|t| t.prompt.as_str())
+                    .or(a.task.as_deref())
+                    .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                    .map_or_else(|| "New thread".to_owned(), |l| l.trim().to_owned());
+                let glyph = if a.approvals() > 0 {
+                    Glyph::Approval
+                } else if d.live() {
+                    Glyph::Running
+                } else {
+                    match a.job {
+                        Job::Queued => Glyph::Queued,
+                        Job::Done => Glyph::Done,
+                        Job::Failed => Glyph::Failed,
+                        Job::Stopped => Glyph::Stopped,
+                        _ if d.history().last().is_some_and(|t| t.state == "failed") => {
+                            Glyph::Failed
+                        }
+                        _ => Glyph::Idle,
+                    }
+                };
+                side::ThreadRow {
+                    number,
+                    label: String::new(),
+                    parent: a.parent,
+                    title,
+                    agent: if a.agent.is_empty() {
+                        a.route.name().to_owned()
+                    } else {
+                        a.agent.clone()
+                    },
+                    model: a.running_model(),
+                    glyph,
+                    elapsed: a.started.filter(|_| d.live()).map(|t| t.elapsed()),
+                    rate: a.run.as_ref().and_then(|r| r.stats.rate),
+                    project: a.project.clone(),
+                    active: number == self.active,
+                    lane: a.lane,
+                    natives: a
+                        .run
+                        .as_ref()
+                        .map(|r| r.natives.iter().map(|n| (n.1.clone(), n.2)).collect())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+        out.sort_by_key(|r| r.number);
+        // Subagents are numbered under their parent: 1.1, 1.2, then 1.2.1.
+        for i in 0..out.len() {
+            let mut chain = vec![];
+            let mut at = i;
+            for _ in 0..8 {
+                let Some(p) = out[at].parent else { break };
+                let Some(pi) = out.iter().position(|r| r.number == p) else {
+                    break;
+                };
+                let nth = out
+                    .iter()
+                    .filter(|r| r.parent == Some(p) && r.number <= out[at].number)
+                    .count();
+                chain.push(nth.to_string());
+                at = pi;
+            }
+            chain.push(out[at].number.to_string());
+            chain.reverse();
+            out[i].label = chain.join(".");
+        }
+        out
+    }
+    fn inbox_rows(&self, app: &App, threads: &[side::ThreadRow]) -> Vec<side::InboxRow> {
+        let mut out = vec![];
+        for (number, a) in self
+            .parked
+            .iter()
+            .map(|p| (p.number, &p.app))
+            .chain(std::iter::once((self.active, app)))
+        {
+            if let Some(run) = &a.run {
+                for r in &run.requests {
+                    out.push(side::InboxRow {
+                        number: Some(number),
+                        kind: side::Kind::Approval,
+                        text: r.summary(),
+                        card: None,
+                    });
+                }
+            }
+        }
+        let number = |name: &str| {
+            if name == self.session {
+                Some(1)
+            } else {
+                name.strip_prefix(self.session)?
+                    .strip_prefix('#')?
+                    .parse()
+                    .ok()
+            }
+        };
+        let cards = app
+            .board
+            .data
+            .inbox
+            .iter()
+            .map(|c| (app.project.clone(), c))
+            .chain(
+                self.elsewhere
+                    .iter()
+                    .flat_map(|(p, cards)| cards.iter().map(move |c| (p.clone(), c))),
+            );
+        for (project, c) in cards {
+            let n = number(&c.session);
+            let kind = match c.kind.as_str() {
+                "Gate" => side::Kind::Gate,
+                "Proposal" => side::Kind::Proposal,
+                "Failure" => side::Kind::Failed,
+                _ => side::Kind::Done,
+            };
+            // A finished turn in the open thread is right there already.
+            if kind == side::Kind::Done && n == Some(self.active) && project == app.project {
+                continue;
+            }
+            let title = n
+                .and_then(|n| threads.iter().find(|t| t.number == n))
+                .map(|t| t.title.clone());
+            let text = match kind {
+                side::Kind::Done => format!("finished · {}", title.unwrap_or_default()),
+                side::Kind::Failed => format!("{} · {}", c.title, title.unwrap_or_default()),
+                _ => c.title.clone(),
+            };
+            out.push(side::InboxRow {
+                number: n,
+                kind,
+                text,
+                card: Some((c.id, project)),
+            });
+        }
+        out
+    }
+    pub fn draw(&mut self, f: &mut Frame, app: &mut App, db: &Store, c: &config::Config) {
+        let full = f.area();
+        let (_, colors) = theme::resolve(c, &app.editor);
+        let beside = matches!(
+            app.mode,
+            Mode::Normal
+                | Mode::Draft
+                | Mode::Command
+                | Mode::Search(_)
+                | Mode::Menu
+                | Mode::Form
+                | Mode::Help
+                | Mode::Agents
+                | Mode::Review
+                | Mode::Decision(_)
+        ) || (app.mode == Mode::Confirm && app.previous != Mode::Terminal);
+        let (left, mut area, right) = if beside && full.width >= 32 && full.height >= 12 {
+            self.side.layout(full, self.split.is_some())
+        } else {
+            (None, full, None)
+        };
+        app.panes = left.is_some() || right.is_some();
+        app.docs_beside = right.is_some();
+        if let Some(s) = self.visible(app, area.width, area.height) {
+            let mut b = area;
+            if s.vertical {
+                area.width /= 2;
+                b.x = area.x + area.width;
+                b.width -= area.width;
+            } else {
+                area.height /= 2;
+                b.y = area.y + area.height;
+                b.height -= area.height;
+            }
+            let mut other = s.second;
+            if self.active == s.second {
+                swap(&mut area, &mut b);
+                other = s.first;
+            }
+            if let Some(p) = self.parked.iter_mut().find(|p| p.number == other) {
+                let row = |i| Rect::new(b.x + 1, b.y + i, b.width - 2, 1);
+                let muted = Style::default().fg(colors[4]);
+                let state = p.db.history().last().map_or("idle", |t| t.state.as_str());
+                f.render_widget(
+                    Line::styled(
+                        format!("Tab {other}  {state}  {} pending", p.app.approvals()),
+                        muted,
+                    ),
+                    row(0),
+                );
+                let room = usize::from(b.height - 4);
+                let lines = p.app.transcript.window(
+                    p.db.history(),
+                    b.width - 2,
+                    room,
+                    &colors,
+                    &mut p.app.scroll,
+                );
+                for (i, l) in lines.into_iter().enumerate() {
+                    f.render_widget(l, row(i as u16 + 2));
+                }
+                f.render_widget(
+                    Line::styled(
+                        format!(
+                            "Draft: {}",
+                            p.app.draft.text().lines().next().unwrap_or_default()
+                        ),
+                        muted,
+                    ),
+                    row(b.height - 1),
+                );
+            }
+        }
+        ui::draw_in(f, app, c, self.session, db.history(), area);
+        if left.is_none() && right.is_none() {
+            return;
+        }
+        let threads = self.rows(app, db);
+        if let Some(r) = left {
+            self.inbox = self.inbox_rows(app, &threads);
+            side::draw_left(f, r, &mut self.side, &self.inbox, &threads, &colors);
+        }
+        if let Some(r) = right {
+            let title = threads
+                .iter()
+                .find(|t| t.active)
+                .map_or_else(|| "New thread".into(), |t| t.title.clone());
+            let slot = roster::roster(c)
+                .iter()
+                .position(|a| a.name == app.agent)
+                .map(|i| i + 1);
+            side::draw_right(
+                f,
+                r,
+                &mut self.side,
+                side::Info {
+                    app,
+                    history: db.history(),
+                    title,
+                    threads: &threads,
+                    slot,
+                },
+                &colors,
+            );
+        }
+        ui::modal(f, app, c, full);
+    }
+    pub fn stop(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        let mut error = None;
+        for (a, d) in self
+            .parked
+            .iter_mut()
+            .map(|p| (&mut p.app, &mut p.db))
+            .chain(std::iter::once((app, db)))
+        {
+            a.run = None;
+            a.term = Default::default();
+            a.docs.stop();
+            if d.live()
+                && let Err(e) = d.interrupt()
+            {
+                error = Some(e);
+            }
+            if d.checkpoint == "pending"
+                && let Err(e) = d.capture("after")
+            {
+                error = Some(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}

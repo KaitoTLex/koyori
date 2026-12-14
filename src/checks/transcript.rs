@@ -1,0 +1,137 @@
+use super::*;
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    style::{Color, Modifier},
+};
+fn turn(s: &str) -> engine::Turn {
+    engine::Turn {
+        id: "one".into(),
+        prompt: "Show the change".into(),
+        answer: s.into(),
+        state: "running".into(),
+    }
+}
+fn paint(
+    term: &mut Terminal<TestBackend>,
+    a: &mut App,
+    h: &[engine::Turn],
+    mono: bool,
+) -> Vec<String> {
+    let cfg = config::Config {
+        palette: Some(std::array::from_fn(|i| Color::Indexed(i as u8))),
+        mono,
+        ..Default::default()
+    };
+    term.draw(|f| ui::draw(f, a, &cfg, "demo", h)).unwrap();
+    let b = term.backend().buffer();
+    b.content
+        .chunks(b.area.width as usize)
+        .map(|row| {
+            row.iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+#[test]
+fn anchored_stream() {
+    let mut term = Terminal::new(TestBackend::new(45, 24)).unwrap();
+    let mut app = App::default();
+    let mut h = [turn(
+        &(0..100).map(|i| format!("line {i}\n")).collect::<String>(),
+    )];
+    paint(&mut term, &mut app, &h, false);
+    app.scroll = 5;
+    let first = paint(&mut term, &mut app, &h, false)[3].clone();
+    h[0].answer.push_str("```rust\nlet a = 1;\n");
+    assert_eq!(paint(&mut term, &mut app, &h, true)[3], first);
+    app.scroll -= 1;
+    assert_ne!(paint(&mut term, &mut app, &h, true)[3], first);
+    app.scroll = 0;
+    assert!(
+        paint(&mut term, &mut app, &h, true)
+            .join("")
+            .contains("let a")
+    );
+}
+#[test]
+fn long_history() {
+    let mut term = Terminal::new(TestBackend::new(45, 24)).unwrap();
+    let mut app = App::default();
+    let mut h = [turn(
+        &"# heading\n- a long piece of text here\n".repeat(10000),
+    )];
+    paint(&mut term, &mut app, &h, false);
+    let now = Instant::now();
+    for i in 0..20 {
+        h[0].answer.push_str(&format!("\nitem {i}"));
+        assert!(
+            paint(&mut term, &mut app, &h, false)
+                .join("")
+                .contains(&format!("item {i}"))
+        );
+    }
+    println!("20 redraws after 20000 lines: {:?}", now.elapsed());
+    assert!(now.elapsed() < Duration::from_millis(500));
+}
+#[test]
+fn transcript_cells() {
+    let t = turn(
+        "## Preview\n- Keep `draft` when changes arrive during streaming\n1. Check output\n```rust\n\tlet count = 42; // retained\n    let msg = \"safe\";\n```\n```diff\n@@ -1 +1 @@\n-old\n+new\n```\n\x1b]8;;file:///bad\x07text\u{9b}2J",
+    );
+    let mut errors = vec![];
+    for w in [45, 160] {
+        let mut term = Terminal::new(TestBackend::new(w, 48)).unwrap();
+        let mut app = App::default();
+        for mono in [false, true] {
+            let rows = paint(&mut term, &mut app, std::slice::from_ref(&t), mono);
+            println!("--- {w} mono={mono}\n{}", rows.join("\n"));
+            for (needle, role, attr) in [
+                ("Preview", 13, Modifier::BOLD),
+                ("- Keep", 12, Modifier::BOLD),
+                ("1.", 12, Modifier::BOLD),
+                ("draft", 10, Modifier::UNDERLINED),
+                ("let", 14, Modifier::BOLD),
+                ("42", 9, Modifier::empty()),
+                ("// retained", 4, Modifier::ITALIC),
+                ("\"safe\"", 11, Modifier::empty()),
+                ("@@", 13, Modifier::BOLD),
+                ("-old", 8, Modifier::empty()),
+                ("+new", 11, Modifier::empty()),
+            ] {
+                let (y, x) = rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, s)| s.find(needle).map(|i| (y, s[..i].chars().count())))
+                    .unwrap();
+                let c = &term.backend().buffer()[(x as u16, y as u16)];
+                println!("{needle} @ {x},{y}: {:?} {:?}", c.fg, c.modifier);
+                if !c.modifier.contains(attr)
+                    || c.fg
+                        != if mono {
+                            Color::Reset
+                        } else {
+                            Color::Indexed(role)
+                        }
+                {
+                    errors.push(needle)
+                }
+            }
+            if !rows.iter().any(|s| s.contains("        let count")) {
+                errors.push("tab")
+            }
+            if w == 45
+                && !rows
+                    .iter()
+                    .any(|s| s.starts_with("       during streaming"))
+            {
+                errors.push("wrap")
+            }
+            assert!(!rows.join("").chars().any(char::is_control));
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+}

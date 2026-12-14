@@ -1,0 +1,6 @@
+// Start with zellij --layout ./layouts/koyori.kdl
+// Ctrl-g returns to normal Zellij bindings on stock configurations.
+default_mode "locked"
+layout {
+    pane command="koyori" close_on_exit=true
+}
