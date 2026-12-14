@@ -1,5 +1,7 @@
 # koyori
 
+> **NOTE**: This is written by agents for agents, or developing clankers. There is truely no limit to the larp. Use at your own caution and if something breaks and you open an issue I will most likely dispatch the latest open weight model to fix it. 
+
 A terminal workspace for the coding agents you already have (Claude Code, Codex and Antigravity), modelled on opencode's TUI and T3 Code's threads and subagents, in Hakui Koyori's pink and purple.
 
 ## Quick start
