@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
     def start(provider,width=45,extra=(),trust=True):
         fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',30,width,0,0))
         args=(['--harness',provider] if provider else [])+(['--trust-workspace'] if trust else [])
-        return subprocess.Popen([binary,*args,*extra],cwd=tmp,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
+        return subprocess.Popen([binary,'--standalone',*args,*extra],cwd=tmp,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
     output=bytearray()
     def wait(**want):
         end=time.monotonic()+5

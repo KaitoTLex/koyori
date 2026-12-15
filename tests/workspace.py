@@ -19,7 +19,7 @@ def exercise(home, width):
     fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',30,width,0,0))
     def child():
         os.setsid();fcntl.ioctl(0,termios.TIOCSCTTY,0)
-    def start(path=root,session='repo',extra=('--include-untracked',)):return subprocess.Popen([BIN,'--project',str(path),'--session',session,'--checkpoints',*extra],cwd=home,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
+    def start(path=root,session='repo',extra=('--include-untracked',)):return subprocess.Popen([BIN,'--standalone','--project',str(path),'--session',session,'--checkpoints',*extra],cwd=home,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
     proc=start();out=bytearray()
     def send(b):os.write(master,b)
     def wait(**expected):

@@ -76,7 +76,7 @@ def launch(home, session, project='demo', width=160):
     def child():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    p = subprocess.Popen([BIN, '--trust-workspace', '--harness', 'claude'], cwd=root, env=env,
+    p = subprocess.Popen([BIN, '--standalone', '--trust-workspace', '--harness', 'claude'], cwd=root, env=env,
                          stdin=slave, stdout=slave, stderr=slave, preexec_fn=child)
     screen = Screen(48, width)
     stop = threading.Event()

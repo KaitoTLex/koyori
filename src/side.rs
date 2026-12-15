@@ -56,6 +56,8 @@ pub struct ThreadRow {
     pub unread: Option<bool>,
     /// When the running turn started.
     pub started: Option<Instant>,
+    /// Another open session's thread (None: the window's own session).
+    pub session: Option<String>,
 }
 /// opencode's animation of one Recents row, as of its vertical session
 /// tabs (component/session-tabs.tsx): the pulse under it, and its marker's
@@ -166,6 +168,8 @@ pub struct InboxRow {
 pub enum Target {
     Inbox(usize),
     Thread(usize),
+    /// A thread of another open session: Enter takes the window there.
+    Elsewhere(String, usize),
 }
 pub struct Side {
     /// The user's choice (leader b); panes still need the room.
@@ -367,12 +371,28 @@ fn inner(area: Rect) -> Rect {
         )
     }
 }
+/// Threads of other open sessions in tree order, a session at a time.
+fn trees(others: &[ThreadRow]) -> Vec<(&ThreadRow, String)> {
+    let mut out = vec![];
+    let mut start = 0;
+    while start < others.len() {
+        let session = &others[start].session;
+        let end = others[start..]
+            .iter()
+            .position(|t| &t.session != session)
+            .map_or(others.len(), |n| start + n);
+        out.extend(tree(&others[start..end]));
+        start = end;
+    }
+    out
+}
 pub fn draw_left(
     f: &mut Frame,
     area: Rect,
     side: &mut Side,
     inbox: &[InboxRow],
     threads: &[ThreadRow],
+    others: &[ThreadRow],
     p: &theme::Palette,
 ) {
     let focused = side.focus == Pane::Left;
@@ -386,8 +406,8 @@ pub fn draw_left(
     let style = |i: usize| Style::default().fg(p[i]);
     let now = Instant::now();
     side.motion
-        .retain(|id, _| threads.iter().any(|t| &t.id == id));
-    for t in threads {
+        .retain(|id, _| threads.iter().chain(others).any(|t| &t.id == id));
+    for t in threads.iter().chain(others) {
         side.motion
             .entry(t.id.clone())
             .or_insert_with(|| Motion::new(t))
@@ -420,16 +440,24 @@ pub fn draw_left(
             Kind::Done => ("✓", 11),
             Kind::Failed => ("✗", 8),
         };
-        let number = row
-            .number
-            .map(|n| {
+        let number = match (&row.session, row.number) {
+            // Another session's request: named by its session.
+            (Some(s), Some(n)) => {
+                let l = others
+                    .iter()
+                    .find(|t| t.number == n && t.session.as_ref() == Some(s))
+                    .map_or(n.to_string(), |t| t.label.clone());
+                format!("{s} #{l} ")
+            }
+            (None, Some(n)) => {
                 let l = threads
                     .iter()
                     .find(|t| t.number == n)
                     .map_or(n.to_string(), |t| t.label.clone());
                 format!("#{l} ")
-            })
-            .unwrap_or_default();
+            }
+            (_, None) => String::new(),
+        };
         lines.push((
             Line::from(vec![
                 Span::styled(format!(" {mark} "), style(color)),
@@ -446,11 +474,14 @@ pub fn draw_left(
     lines.push((
         Line::from(vec![
             Span::styled("Recents", style(theme::PRIMARY).bold()),
-            Span::styled(format!(" · {}", threads.len()), style(4)),
+            Span::styled(format!(" · {}", threads.len() + others.len()), style(4)),
         ]),
         None,
     ));
-    let order = tree(threads);
+    // This window's session first, then every other session open here, as
+    // T3 Code lists every project's threads in one sidebar.
+    let mut order = tree(threads);
+    order.extend(trees(others));
     let projects: Vec<PathBuf> = {
         let mut seen: Vec<PathBuf> = vec![];
         for (t, _) in &order {
@@ -466,6 +497,7 @@ pub fn draw_left(
     for project in &projects {
         let running = threads
             .iter()
+            .chain(others)
             .filter(|t| &t.project == project && t.glyph == Glyph::Running)
             .count();
         if grouped {
@@ -531,13 +563,19 @@ pub fn draw_left(
             } else {
                 format!(" {}", t.agent)
             };
-            let left_w = 4 + branch.chars().count() + who.chars().count() + right.len() + 1;
+            // Another session's thread carries its session's name.
+            let number = match &t.session {
+                Some(s) => format!("{s} #{} ", t.label),
+                None => format!("#{} ", t.label),
+            };
+            let named = t.session.as_ref().map_or(0, |s| s.chars().count() + 1);
+            let left_w = 4 + named + branch.chars().count() + who.chars().count() + right.len() + 1;
             let title_w = w.saturating_sub(left_w + 1);
             let mut spans = vec![
                 Span::styled(branch.clone(), style(3)),
                 Span::styled(format!("{mark} "), Style::default().fg(color)),
                 Span::styled(
-                    format!("#{} ", t.label),
+                    number,
                     style(if t.active { theme::PRIMARY } else { 4 }).bold(),
                 ),
                 Span::styled(
@@ -551,7 +589,11 @@ pub fn draw_left(
                 spans.push(Span::raw(" ".repeat(w.saturating_sub(used + right.len()))));
                 spans.push(Span::styled(right, style(4)));
             }
-            lines.push((Line::from(spans), Some(Target::Thread(t.number))));
+            let target = match &t.session {
+                Some(s) => Target::Elsewhere(s.clone(), t.number),
+                None => Target::Thread(t.number),
+            };
+            lines.push((Line::from(spans), Some(target)));
         }
         lines.push((Line::default(), None));
     }
@@ -587,6 +629,10 @@ pub fn draw_left(
             Some(Target::Thread(n)) => threads
                 .iter()
                 .find(|t| t.number == *n)
+                .and_then(|t| side.motion.get(&t.id)),
+            Some(Target::Elsewhere(s, n)) => others
+                .iter()
+                .find(|t| t.number == *n && t.session.as_ref() == Some(s))
                 .and_then(|t| side.motion.get(&t.id)),
             _ => None,
         };

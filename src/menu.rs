@@ -235,7 +235,9 @@ impl Menu {
         self.items.retain(|i| !i.custom);
         let typed = self.filter.trim();
         if self.kind == Kind::Sessions {
-            if valid_session(typed) && !self.items.iter().any(|i| !i.section && i.label == typed) {
+            if host::valid_session(typed)
+                && !self.items.iter().any(|i| !i.section && i.label == typed)
+            {
                 self.items.push(Item {
                     custom: true,
                     ..Item::new(

@@ -40,7 +40,7 @@ def launch(home, width, project='demo', session='one', claude=False):
     def child():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    args = [binary] + (['--trust-workspace','--harness','claude'] if claude else [])
+    args = [binary, '--standalone'] + (['--trust-workspace','--harness','claude'] if claude else [])
     p = subprocess.Popen(args,cwd=root,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
     out = bytearray()
     screen = Screen(48, width)

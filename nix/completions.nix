@@ -1,7 +1,7 @@
 { lib, writeTextDir }:
 let
-  commands = "keys harness harness-doctor models routes doctor hello ls tail status inbox actions action help";
-  flags = "--project --checkpoints --include-untracked --harness --trust-workspace --session --version --help";
+  commands = "service keys harness harness-doctor models routes doctor hello ls tail status inbox actions action help";
+  flags = "--project --checkpoints --include-untracked --harness --trust-workspace --dangerously-skip-permissions --standalone --session --version --help";
   words = "${commands} ${flags}";
 in [
     (writeTextDir "share/bash-completion/completions/koyori" ''

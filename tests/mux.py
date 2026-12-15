@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as root:
             time.sleep(.03)
         raise AssertionError((expected,last,mux('capture-pane','-p',check=False)))
     try:
-        mux('new-session','-d','-x','45','-y','22',binary,'--session','mux')
+        mux('new-session','-d','-x','45','-y','22',binary,'--standalone','--session','mux')
         wait(width=45,multiplexers=['tmux'],mode='Insert',route='fake')
         mux('send-keys','Escape');wait(mode='Normal')
         mux('send-keys','-l',' a');wait(mode='Activity')

@@ -28,6 +28,9 @@ pub struct Config {
     pub max_subagents: usize,
     /// Offer agents koyori's `delegate` tool to start subagents themselves.
     pub delegate: bool,
+    /// Plain `koyori` attaches to the background service (see service.rs);
+    /// false runs each launch standalone, as `--standalone` does.
+    pub service: bool,
 }
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -47,22 +50,27 @@ struct Layer {
     dangerously_skip_permissions: Option<bool>,
     max_subagents: Option<usize>,
     delegate: Option<bool>,
+    service: Option<bool>,
 }
 #[cfg(test)]
 pub fn parse(text: &str) -> Result<Config> {
-    build(vec![toml::from_str(text)?], false)
+    build(vec![toml::from_str(text)?], false, false)
 }
 #[cfg(test)]
 pub fn defaults() -> Result<Config> {
-    build(vec![], false)
+    build(vec![], false, false)
 }
 /// The defaults for this terminal, when the config files are unusable.
 pub fn fallback() -> Result<Config> {
-    build(vec![], inside_vim())
+    build(vec![], inside_vim(), no_color())
+}
+/// The defaults for a window in terminal `p`, when the files are unusable.
+pub fn fallback_for(p: &theme::Profile) -> Result<Config> {
+    build(vec![], p.inside_vim(), p.no_color)
 }
 /// Validate one extra layer on top of defaults, e.g. before writing it.
 pub fn check(text: &str) -> Result<()> {
-    build(vec![toml::from_str(text)?], false).map(drop)
+    build(vec![toml::from_str(text)?], false, false).map(drop)
 }
 pub fn dir() -> Result<PathBuf> {
     Ok(home("XDG_CONFIG_HOME", ".config")?.join("koyori"))
@@ -105,7 +113,7 @@ impl Config {
         self.dangerously_skip_permissions || self.skip_flag
     }
 }
-pub fn load() -> Result<Config> {
+fn layers() -> Result<Vec<Layer>> {
     let mut layers = vec![];
     for path in files()? {
         layers.push(
@@ -113,20 +121,33 @@ pub fn load() -> Result<Config> {
                 .map_err(|_| anyhow::anyhow!("invalid TOML in {}", path.display()))?,
         )
     }
-    build(layers, inside_vim())
+    Ok(layers)
+}
+/// The config for this process's own terminal.
+pub fn load() -> Result<Config> {
+    build(layers()?, inside_vim(), no_color())
+}
+/// The config for a service window in terminal `p`: Vim editing and colors
+/// follow that window's terminal, as `load` follows this process's.
+pub fn load_for(p: &theme::Profile) -> Result<Config> {
+    build(layers()?, p.inside_vim(), p.no_color)
 }
 /// Running in a Neovim terminal or Vim's `:terminal`: Vim editing is the
 /// default and the prompt keeps to Vim's keys (see App::vim_profile).
 pub fn inside_vim() -> bool {
     std::env::var_os("NVIM").is_some() || std::env::var_os("VIM_TERMINAL").is_some()
 }
-fn build(layers: Vec<Layer>, vim: bool) -> Result<Config> {
+fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+}
+fn build(layers: Vec<Layer>, vim: bool, no_color: bool) -> Result<Config> {
     use Action::*;
     let mut c = Config {
         vim,
-        mono: std::env::var_os("NO_COLOR").is_some(),
+        mono: no_color,
         max_subagents: 3,
         delegate: true,
+        service: true,
         ..Default::default()
     };
     // A small Vim layer for reading (after Esc) plus one menu. A leading space
@@ -249,6 +270,9 @@ fn build(layers: Vec<Layer>, vim: bool) -> Result<Config> {
         if let Some(v) = layer.delegate {
             c.delegate = v;
         }
+        if let Some(v) = layer.service {
+            c.service = v;
+        }
         let mut seen = std::collections::BTreeSet::new();
         for (key, name) in layer.keys {
             let key = key.replace("<leader>", " ").replace("<Space>", " ");
@@ -296,7 +320,8 @@ fn build(layers: Vec<Layer>, vim: bool) -> Result<Config> {
     for (a, b) in c.keys.keys().zip(c.keys.keys().skip(1)) {
         ensure!(!b.starts_with(a), "prefix collision: {a}")
     }
-    c.mono |= std::env::var_os("NO_COLOR").is_some();
+    // NO_COLOR wins even over `mono = false`.
+    c.mono |= no_color;
     Ok(c)
 }
 

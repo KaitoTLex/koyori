@@ -36,7 +36,7 @@ def run(home,width,reopen=False):
     env=dict(HOME=str(home),PATH=str(home),XDG_RUNTIME_DIR=str(home),TERM='xterm',KOYORI_SESSION='tabs')
     master,slave=os.openpty()
     fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',48,width,0,0))
-    p=subprocess.Popen([binary,'--trust-workspace','--harness','claude'],env=env,cwd=home,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
+    p=subprocess.Popen([binary,'--standalone','--trust-workspace','--harness','claude'],env=env,cwd=home,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
     output=bytearray()
     def wait(**want):
         end=time.monotonic()+4
@@ -82,7 +82,7 @@ def run(home,width,reopen=False):
         for action in ['approve','decline','focus','shell','send','queue','toggle-docs','next-tab']:
             query('action',action,json.dumps({'thread':first}),code=4)
         wait(thread=second,pending_total=2)
-        contender=subprocess.run([binary,'--session','other'],env=env,cwd=home,capture_output=True,timeout=3)
+        contender=subprocess.run([binary,'--standalone','--session','other'],env=env,cwd=home,capture_output=True,timeout=3)
         assert contender.returncode and b'checkout already in use' in contender.stderr
         keys(b'zz\x1b');wait(mode='Normal');keys(b'\x17h');wait(thread=first,draft_bytes=5)
         keys(b'gt');wait(thread=second,draft_bytes=2)

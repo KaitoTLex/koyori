@@ -9,7 +9,7 @@ with tempfile.TemporaryDirectory() as d:
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     token = 'ab'*32
-    p = subprocess.Popen([sys.argv[1], '--session','test'], stdin=slave,stdout=slave,stderr=slave,
+    p = subprocess.Popen([sys.argv[1], '--standalone', '--session','test'], stdin=slave,stdout=slave,stderr=slave,
         cwd=d, preexec_fn=child, env=dict(HOME=d,XDG_RUNTIME_DIR=d,NVIM='fixture',KOYORI_EDITOR_TOKEN=token,TERM='xterm'))
     def rpc(action, **args):
         with socket.socket(socket.AF_UNIX) as s:

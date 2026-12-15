@@ -63,7 +63,8 @@ fn winsize((w, h): (u16, u16)) -> libc::winsize {
     }
 }
 impl Pty {
-    fn start(size: (u16, u16), session: &str) -> Result<Self> {
+    /// A shell in `cwd`, the thread's project.
+    fn start(size: (u16, u16), session: &str, cwd: &Path) -> Result<Self> {
         let shell = PathBuf::from(env::var_os("SHELL").context("Set SHELL to absolute bash path")?);
         ensure!(
             shell.is_absolute() && shell.ends_with("bash"),
@@ -93,7 +94,11 @@ impl Pty {
         let path = env::join_paths(
             env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|d| d.is_absolute()),
         )?;
-        let worker = Command::new("/proc/self/exe")
+        let mut worker = Command::new("/proc/self/exe");
+        if !cwd.as_os_str().is_empty() {
+            worker.current_dir(cwd);
+        }
+        let worker = worker
             .args(["--trust-workspace", "--pty-worker"])
             .env_clear()
             .env("PATH", path)
@@ -345,7 +350,8 @@ impl App {
             self.ask_trust(None);
             return Ok(());
         }
-        let (w, h) = terminal::size()?;
+        // The window's size, not the process's terminal: a service has none.
+        let (w, h) = (self.width, self.height);
         let dims = size(w, h);
         let page = dims.1 as usize;
         match k.code {
@@ -353,7 +359,7 @@ impl App {
             Char('+') if t.pty.is_none() => {
                 ensure!(w >= 32 && h >= 12, "Resize before starting");
                 *t = Terminal {
-                    pty: Some(Pty::start(dims, &self.session)?),
+                    pty: Some(Pty::start(dims, &self.session, &self.project)?),
                     capture: true,
                     ..Default::default()
                 };

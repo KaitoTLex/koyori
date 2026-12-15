@@ -108,6 +108,13 @@ end
 local function random(n)
   return uv.random(n):gsub('.',function(c) return ('%02x'):format(c:byte()) end)
 end
+-- The project's own session, as `koyori` in a terminal there opens: the
+-- float is one more window onto it in the koyori service.
+local function shared(root)
+  local name=vim.fs.basename(root)
+  if #name<=48 and name~='.' and name~='..' and name:match('^[%w_.][%w_.-]*$') then return name end
+  return 'nv'..random(6)
+end
 return function(M,options,attached)
   local function project() return assert(uv.fs_realpath(fn.getcwd())) end
   local function open(text,review,origin,name,reopen)
@@ -125,15 +132,17 @@ return function(M,options,attached)
     local opts=options()
     local bin=fn.exepath(opts.bin or 'koyori')
     assert(bin:match('^/[%w_./+-]+$'),'expected a simple absolute koyori executable')
-    local session=name or 'nv'..random(6)
+    -- A gateway launch gets a session of its own; named ones keep their name.
+    local session=name or (review and 'nv'..random(6)) or shared(root)
+    -- The window's handle: koyori answers this float's requests by it.
     local t={session=session,root=root,stamps={},checked=uv.now(),
       socket=vim.env.XDG_RUNTIME_DIR..'/koyori/'..session..'.sock',
-      token=random(32)}
-    local env={KOYORI_SESSION=session,KOYORI_EDITOR_TOKEN=t.token}
+      token=random(32),window=random(16)}
+    local env={KOYORI_SESSION=session,KOYORI_EDITOR_TOKEN=t.token,KOYORI_EDITOR_WINDOW=t.window}
     local argv={bin}
     if name then
       if attached[name] or uv.fs_lstat(t.socket) then return warn('session already in use') end
-      t.nonce=random(16)
+      t.nonce=t.window
       env.KOYORI_EDITOR_SESSION=vim.json.encode({name,root,reopen,t.nonce})
       table.insert(argv,'--editor-session')
     end
@@ -164,7 +173,7 @@ return function(M,options,attached)
     M.attach(session,function(h)
       if not vim.tbl_contains(h.features,'editor-v1') then return warn('plugin editor v1, binary missing editor-v1') end
       t.instance=h.instance;connect(t,text)
-    end,t.nonce)
+    end,t.window)
   end
   local function review(args,name,reopen)
     if current then return warn('close the existing child first') end

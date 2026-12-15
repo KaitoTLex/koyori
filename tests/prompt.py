@@ -40,7 +40,7 @@ def launch(home,width,K):
     master,slave=os.openpty();original=termios.tcgetattr(slave)
     fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',rows,width,0,0))
     def child():os.setsid();fcntl.ioctl(0,termios.TIOCSCTTY,0)
-    proc=subprocess.Popen([BIN],cwd=home/'project',env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
+    proc=subprocess.Popen([BIN,'--standalone'],cwd=home/'project',env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
     screen,seen,sock=Screen(rows,width),bytearray(),home/'koyori/prompt.sock'
     stop=threading.Event()
     def drain():

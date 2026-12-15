@@ -15,7 +15,7 @@ def run(home, env_extra, config=''):
     def child():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    p = subprocess.Popen([os.path.abspath(sys.argv[1])], cwd=home, env=env,
+    p = subprocess.Popen([os.path.abspath(sys.argv[1]), '--standalone'], cwd=home, env=env,
                          stdin=slave, stdout=slave, stderr=slave, preexec_fn=child)
     out = bytearray()
     def wait(keys=b'', text=b'', **want):

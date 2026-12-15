@@ -58,13 +58,14 @@ impl Bridge {
     pub fn hide(&mut self) -> Result<()> {
         self.post(json!({"kind":"hide","id":engine::id()}))
     }
-    pub fn jump(&mut self, path: &str, line: usize) -> Result<()> {
+    /// Ask the parent editor to open `path` (relative to the project `root`).
+    pub fn jump(&mut self, root: &Path, path: &str, line: usize) -> Result<()> {
         ensure!(self.alive(), "Reconnect parent editor");
         ensure!(
             path.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-./_ ".contains(&b))
                 && line > 0
-                && line <= files::snapshot(path)?.len().max(1),
+                && line <= files::snapshot(root, path)?.len().max(1),
             "Invalid file:line"
         );
         self.post(json!({"kind":"jump","id":engine::id(),"path":path,"line":line}))

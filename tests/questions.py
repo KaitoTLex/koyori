@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         fcntl.ioctl(0,termios.TIOCSCTTY,0)
     def start(harness,*extra):
         fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',30,100,0,0))
-        return subprocess.Popen([binary,'--harness',harness,'--trust-workspace',*extra],cwd=tmp,env=env,
+        return subprocess.Popen([binary,'--standalone','--harness',harness,'--trust-workspace',*extra],cwd=tmp,env=env,
                                 stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
     output=bytearray()
     def fake(name):

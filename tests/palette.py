@@ -13,7 +13,7 @@ def run(home, width, kind):
     cfg.write_text(vim+'mono=false'+('\ntheme="terminal"' if kind == 'terminal' else ''))
     env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home), XDG_STATE_HOME=str(home),
                KOYORI_CONFIG=str(cfg), TERM='xterm-256color', KOYORI_SESSION='test')
-    cmd = [BIN]
+    cmd = [BIN, '--standalone']
     if kind == 'float':
         env.update(ROOT=str(ROOT), BIN=BIN, PATH=os.environ['PATH'], SHELL='/bin/sh', COLORTERM='truecolor', KOYORI_HARNESS='fake')
         cmd = [sys.argv[2], '-u', 'NONE', '-i', 'NONE', '-n', '--cmd', 'set shortmess+=I', '-c', 'luafile '+str(ROOT/'tests/float.lua')]

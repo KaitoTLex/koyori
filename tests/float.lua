@@ -8,7 +8,7 @@ local function change(color)
   vim.api.nvim_exec_autocmds('ColorScheme', {pattern='fixture'})
 end
 change('#123456')
-vim.fn.jobstart({vim.env.BIN}, {term=true, on_exit=function() vim.schedule(function() vim.cmd('qa!') end) end})
+vim.fn.jobstart({vim.env.BIN, '--standalone'}, {term=true, on_exit=function() vim.schedule(function() vim.cmd('qa!') end) end})
 vim.cmd('startinsert')
 vim.keymap.set('t', '<F5>', function() change('#654321') end)
 vim.keymap.set('t', '<F6>', function()

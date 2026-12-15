@@ -117,6 +117,8 @@ pub struct Args {
     cursor: Option<String>,
     token: Option<String>,
     tasks: Option<Vec<Task>>,
+    /// `hello` from a Neovim plugin: the window it launched.
+    window: Option<String>,
 }
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +127,17 @@ pub struct Request {
     id: String,
     action: String,
     args: Args,
+}
+impl Request {
+    /// The window an editor request is for: `hello` names it, `palette` and
+    /// `editor` carry it as their instance (see host::Host::control).
+    pub fn addressed(&self) -> Option<&str> {
+        match self.action.as_str() {
+            "hello" => self.args.window.as_deref(),
+            "palette" | "editor" => self.args.instance.as_deref(),
+            _ => None,
+        }
+    }
 }
 pub type Mail = (Request, oneshot::Sender<Value>);
 fn error(id: &str, code: &str) -> Value {
@@ -153,7 +166,7 @@ fn access(name: &str) -> Option<(Access, &'static str)> {
         "delegate" => (Agent, "token thread:id tasks:{task,agent?}[1..6]"),
         "result" => (Agent, "token thread:id"),
         _ => match lookup(name).ok()? {
-            Action::Hello => (Read, "versions:u32[]"),
+            Action::Hello => (Read, "versions:u32[] window?:id"),
             Action::Status => (Read, "thread?:id"),
             Action::Inbox => (Read, "cursor?:opaque"),
             Action::Actions => (Read, ""),
@@ -221,7 +234,8 @@ pub fn route(
 ) -> Value {
     let fail = |code| error(&r.id, code);
     let args = &r.args;
-    if args.cursor.is_some() && r.action != "inbox" {
+    if args.cursor.is_some() && r.action != "inbox" || args.window.is_some() && r.action != "hello"
+    {
         return fail("invalid_args");
     }
     if matches!(access(&r.action), Some((Access::Agent, _))) {

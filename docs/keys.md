@@ -161,11 +161,13 @@ Leader `h` focuses the left pane and leader `l` the right one; leader `l` from t
 
 **Left pane.** First the inbox: approvals and agents' questions from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number; a turn of another session in the same project is named `NAME #n`, and Enter on it switches to that session. Then **Recents** with its count: every thread of the session as a tree, under purple project names when threads span several projects (with one project the names are left out; the right pane shows it) with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (opencode's braille spinner while it works, ◌ queued, ⚠ needs approval, a pink • for work finished out of view and not yet opened, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs. The pane is raised (base01), as opencode's tab rail, and its rows animate as opencode's vertical tabs: light sweeps across a working row and its spinner brightens as it passes, the left edge flashes when work starts or stops, a row that finishes out of view pulses once and keeps a pink glow until you open it, and the glow then spreads and fades while the dot dissolves.
 
+Every repository from one place (2026-12-15): after the session's own threads, Recents lists the threads of every other session open in this koyori (the service's, or those a standalone koyori opened with `/sessions`) under their project names, as T3 Code's sidebar lists every project's threads, each labelled `SESSION #N` and animated alike. Enter on one switches the window to that session and opens the thread. Approvals and questions waiting in those sessions join the inbox as `SESSION #N`; Enter there switches and opens the review card. A koyori.nvim float's own sessions (`:KoyoriNew`, `:KoyoriClaude`) are left out of other windows.
+
 | Key | Action |
 |---|---|
 | `j` `k`, ↓ ↑ | move |
 | `g` `G`, Home End | first · last row |
-| Enter, `o` | open the thread; an approval also opens its review card, a question its question card, a gate or proposal the inbox board |
+| Enter, `o` | open the thread; an approval also opens its review card, a question its question card, a gate or proposal the inbox board; another session's thread or request switches the window to that session first |
 | `p` | paste a finished subagent's result into its parent's prompt, which must be empty |
 | `x` | stop the thread and its subagents |
 | `d` | dismiss a finished or failed notice; approvals, gates and proposals need an answer |

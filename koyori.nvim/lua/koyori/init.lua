@@ -68,9 +68,11 @@ function M.attach(session, ready, expected)
   local buf = vim.api.nvim_get_current_buf()
   vim.api.nvim_create_autocmd('BufWinEnter', {group=t.group, buffer=buf, callback=function() push(t) end})
   vim.api.nvim_create_autocmd({'TermClose','BufWipeout'}, {group=t.group, buffer=buf, callback=function() M.detach(session) end})
+  -- A launched float names its window; koyori answers with it as instance.
+  local args = {versions={1}, window=expected}
   local function hello(retries)
     if t.closed then return end
-    request(t, 'hello', {versions={1}}, function(reply, err)
+    request(t, 'hello', args, function(reply, err)
       if t.closed then return end
       if not reply and retries > 0 then
         vim.defer_fn(function() hello(retries-1) end, 50)
@@ -84,7 +86,8 @@ function M.attach(session, ready, expected)
       end
     end)
   end
-  hello(10)
+  -- The first float may start the koyori service: allow it five seconds.
+  hello(100)
 end
 require('koyori.parent')(M,function() return opts end,attached)
 return M

@@ -45,7 +45,7 @@ os.execv('{shutil.which('bash')}',['bash','--norc','--noprofile','-i'])
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     resize(width)
-    args = [binary] + (['--trust-workspace'] if trusted else [])
+    args = [binary, '--standalone'] + (['--trust-workspace'] if trusted else [])
     proc = subprocess.Popen(args, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child)
     out = bytearray()
     def rpc(action='status'):

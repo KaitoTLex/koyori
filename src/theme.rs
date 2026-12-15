@@ -44,15 +44,68 @@ const LOTUS: [u32; 16] = [
     0xcc6d00, 0x77713f, 0x6f894e, 0x597b75, 0x4d699b, 0x624c83, 0xb35b79,
 ];
 
+/// The terminal a window runs in, as its environment describes it. A
+/// standalone koyori reads its own; the service gets one per window from
+/// that window's client (see service.rs) and draws each with its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profile {
+    pub term: String,
+    pub colorterm: String,
+    pub colorfgbg: String,
+    pub tmux: bool,
+    pub zellij: bool,
+    pub no_color: bool,
+    /// In a Neovim terminal (`$NVIM`).
+    pub nvim: bool,
+    /// In Vim's `:terminal` (`$VIM_TERMINAL`).
+    pub vim_terminal: bool,
+}
+impl Profile {
+    pub fn from_env() -> Self {
+        let var = |k| env::var(k).unwrap_or_default();
+        let set = |k| env::var_os(k).is_some();
+        Self {
+            term: var("TERM"),
+            colorterm: var("COLORTERM"),
+            colorfgbg: var("COLORFGBG"),
+            tmux: set("TMUX"),
+            zellij: set("ZELLIJ") || set("ZELLIJ_SESSION_NAME"),
+            no_color: set("NO_COLOR"),
+            nvim: set("NVIM"),
+            vim_terminal: set("VIM_TERMINAL"),
+        }
+    }
+    /// Vim editing is the default and koyori keeps to Vim's keys.
+    pub fn inside_vim(&self) -> bool {
+        self.nvim || self.vim_terminal
+    }
+    pub fn wrappers(&self) -> Vec<&'static str> {
+        let mut names = vec![];
+        if self.tmux {
+            names.push("tmux")
+        }
+        if self.zellij {
+            names.push("zellij")
+        }
+        names
+    }
+}
+static PROFILE: std::sync::Mutex<Option<Profile>> = std::sync::Mutex::new(None);
+/// The terminal being drawn or keyed now: this process's own unless a
+/// service window set its own with `use_profile`.
+pub fn profile() -> Profile {
+    let mut p = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    p.get_or_insert_with(Profile::from_env).clone()
+}
+pub fn use_profile(p: &Profile) {
+    let mut cur = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    if cur.as_ref() != Some(p) {
+        *cur = Some(p.clone());
+    }
+}
 pub fn wrappers() -> Vec<&'static str> {
-    let mut names = vec![];
-    if env::var_os("TMUX").is_some() {
-        names.push("tmux")
-    }
-    if env::var_os("ZELLIJ").is_some() || env::var_os("ZELLIJ_SESSION_NAME").is_some() {
-        names.push("zellij")
-    }
-    names
+    profile().wrappers()
 }
 /// Slots with a fixed role in koyori's UI, in Base16 order.
 pub const PRIMARY: usize = 13;
@@ -74,30 +127,27 @@ pub fn resolve(config: &crate::config::Config, editor: &Editor) -> (&'static str
     if let Some(p) = editor.snapshot {
         return ("editor", p);
     }
-    let light =
-        env::var("COLORFGBG").is_ok_and(|s| matches!(s.rsplit(';').next(), Some("7" | "15")));
-    let term = env::var("TERM").unwrap_or_default();
-    let dumb = matches!(term.as_str(), "" | "dumb" | "unknown");
-    let colorterm = env::var("COLORTERM").unwrap_or_default();
+    let profile = profile();
+    let light = matches!(profile.colorfgbg.rsplit(';').next(), Some("7" | "15"));
+    let term = profile.term.as_str();
+    let dumb = matches!(term, "" | "dumb" | "unknown");
+    let colorterm = profile.colorterm.as_str();
     let extended = term.contains("256") || term.contains("direct") || !colorterm.is_empty();
+    let wrapped = !profile.wrappers().is_empty();
     match config.theme.as_deref() {
         Some("wave") => ("wave", WAVE.map(rgb)),
         Some("lotus") => ("lotus", LOTUS.map(rgb)),
         None if dumb && light => ("lotus", LOTUS.map(rgb)),
         None if dumb => ("wave", WAVE.map(rgb)),
-        Some("terminal") => (
-            "terminal",
-            indexed(light, wrappers().is_empty() && extended),
-        ),
+        Some("terminal") => ("terminal", indexed(light, !wrapped && extended)),
         _ => {
-            let depth =
-                if wrappers().is_empty() && matches!(colorterm.as_str(), "truecolor" | "24bit") {
-                    Depth::Rgb
-                } else if extended || !wrappers().is_empty() {
-                    Depth::Indexed
-                } else {
-                    Depth::Ansi
-                };
+            let depth = if !wrapped && matches!(colorterm, "truecolor" | "24bit") {
+                Depth::Rgb
+            } else if extended || wrapped {
+                Depth::Indexed
+            } else {
+                Depth::Ansi
+            };
             ("koyori", koyori(light, depth))
         }
     }

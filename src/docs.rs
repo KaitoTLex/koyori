@@ -60,7 +60,7 @@ fn links(map: &str) -> Vec<&str> {
         .filter_map(|s| s.split_whitespace().next())
         .collect()
 }
-fn revise(old: &str, text: &str) -> String {
+fn revise(root: &Path, old: &str, text: &str) -> String {
     let mut rows = Vec::new();
     for word in text.split_whitespace().take(100) {
         let word = word.trim_matches(['`', '"', '\'', ',', '(', ')', ';']);
@@ -73,7 +73,7 @@ fn revise(old: &str, text: &str) -> String {
             .next()
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(1);
-        let Ok(lines) = files::snapshot(path) else {
+        let Ok(lines) = files::snapshot(root, path) else {
             continue;
         };
         if line == 0 || line > lines.len() {
@@ -178,7 +178,11 @@ impl View {
                 .take(8)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let map = revise(&self.journal.map, &format!("{goal} {paths} {result}"));
+            let map = revise(
+                db.root().unwrap_or(Path::new("")),
+                &self.journal.map,
+                &format!("{goal} {paths} {result}"),
+            );
             let mut body = format!(
                 "#{}  {goal}\nReported: {result}\nObserved paths: {}",
                 e.seq,
@@ -205,13 +209,13 @@ impl View {
     fn depth(&self) -> usize {
         self.depth.unwrap_or(1)
     }
-    fn follow(&mut self) -> Result<()> {
+    fn follow(&mut self, root: &Path) -> Result<()> {
         let (path, n) = links(&self.journal.map)
             .get(self.link)
             .and_then(|s| s.rsplit_once(':'))
             .context("No file link")?;
         let n = n.parse::<usize>()?;
-        let lines = files::snapshot(path)?;
+        let lines = files::snapshot(root, path)?;
         ensure!(n > 0 && n <= lines.len(), "Line no longer available");
         let mut s = format!("{path}:{n}\n");
         for (i, line) in lines.iter().enumerate().skip(n - 1).take(100) {
@@ -358,7 +362,7 @@ impl App {
                 let n = links(&d.journal.map).len().max(1);
                 d.link = (d.link + if k.code == Char(']') { 1 } else { n - 1 }) % n;
             }
-            Char('e') => d.follow()?,
+            Char('e') => d.follow(&self.project)?,
             _ => return Ok(false),
         }
         Ok(true)

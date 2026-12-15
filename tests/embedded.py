@@ -2,6 +2,38 @@
 import os, sys, time, select, subprocess, termios, struct, fcntl, json, socket, tempfile, shutil
 from pathlib import Path
 
+def both(env,home):
+    """A terminal window in the float's project joins its session in the same
+    koyori service: Neovim and the terminal show the same sessions."""
+    env=dict(env);env.pop('NVIM',None)
+    master,slave=os.openpty()
+    fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',40,150,0,0))
+    def child():
+        os.setsid();fcntl.ioctl(0,termios.TIOCSCTTY,0)
+    term=subprocess.Popen([env['BIN']],cwd=home,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
+    out=bytearray()
+    def service():
+        r=subprocess.run([env['BIN'],'service','status'],env=env,capture_output=True,timeout=5,stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout)
+    try:
+        end=time.monotonic()+8
+        while True:
+            while select.select([master],[],[],0)[0]:out.extend(os.read(master,65536))
+            s=service()
+            shared=[x for x in s.get('sessions',[]) if x['session']==home.name]
+            if shared and shared[0]['windows']==2 and b'Ask anything' in out:break
+            assert time.monotonic()<end and term.poll() is None,(s,out[-600:])
+            time.sleep(.05)
+        assert len(s['sessions'])==1 and s['windows']==2,s
+        os.write(master,b'\x1b');time.sleep(.3);os.write(master,b' q')
+        assert term.wait(timeout=5)==0
+        while select.select([master],[],[],.1)[0]:out.extend(os.read(master,65536))
+        assert b'Continue  koyori --session '+home.name.encode() in out,out[-400:]
+        assert service()['windows']==1
+        print('PASS a terminal window joins the Neovim float\'s session in one koyori service')
+    finally:
+        if term.poll() is None:term.kill();term.wait()
+        os.close(master);os.close(slave)
 def run(home,width,phase=None):
     (home/'report').unlink(missing_ok=True)
     env=dict(HOME=str(home),PATH=os.environ['PATH'],TERM='xterm-256color',COLORTERM='truecolor',
@@ -146,11 +178,14 @@ def run(home,width,phase=None):
         resize(160 if width==45 else 45)
         wait(b' slop',parent=t,width=160 if width==45 else 45)
         wait(b' slop',parent={'name':'other.txt','mode':'n'})
+        if not os.getenv('PACKAGED'):both(env,home)
         os.write(master,b':qa!\r');p.wait(timeout=4)
         print('PASS outer PTY',width,'toggleterm 101' if 'TOGGLE' in env else 'native float')
     finally:
         if p.poll() is None:p.terminate();p.wait(timeout=4)
         os.close(master);os.close(slave)
+        # The floats were windows onto the koyori service, which outlives them.
+        subprocess.run([env['BIN'],'service','stop','--yes'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=15)
 for w in (45,160):
     with tempfile.TemporaryDirectory(prefix='e') as d:
         if os.getenv('REOPEN'):

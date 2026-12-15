@@ -133,6 +133,58 @@ pub enum Suspend {
     Editor,
     Install(usize),
 }
+/// A `Suspend` ready to run in a terminal: this process's own, or a
+/// service window's, whose client runs it (see service.rs).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outside {
+    /// `$VISUAL` or `$EDITOR` on this prompt file.
+    Editor(PathBuf),
+    /// The official installer of harness::KNOWN[i].
+    Install(usize),
+}
+impl Outside {
+    /// Run it with the terminal handed over, in `cwd`. Ok holds the notice.
+    pub fn run(&self, cwd: &Path) -> Result<String> {
+        match self {
+            Outside::Install(i) => {
+                let result = harness::KNOWN
+                    .get(*i)
+                    .context("unknown harness")
+                    .and_then(harness::run_installer);
+                match &result {
+                    Ok(s) => println!("\n{s}"),
+                    Err(e) => println!("\n{e}"),
+                }
+                println!("Press Enter to return to koyori");
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                result
+            }
+            Outside::Editor(path) => {
+                let editor = env::var("VISUAL")
+                    .or_else(|_| env::var("EDITOR"))
+                    .unwrap_or_else(|_| "vi".into());
+                let mut words = editor.split_whitespace();
+                let program = words.next().context("empty $EDITOR")?.to_owned();
+                let mut cmd = std::process::Command::new(&program);
+                if cwd.is_dir() {
+                    cmd.current_dir(cwd);
+                }
+                let status = cmd
+                    .args(words)
+                    .arg(path)
+                    .status()
+                    .with_context(|| format!("could not start {program}"))?;
+                ensure!(
+                    status.success(),
+                    "{program} exited with {status}; prompt unchanged"
+                );
+                Ok(String::new())
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub struct App {
     pub window: Option<Action>,
@@ -174,6 +226,8 @@ pub struct App {
     pub scroll: usize,
     pub transcript: ui::transcript::View,
     pub width: u16,
+    /// The window's rows (set with `width` before keys and drawing).
+    pub height: u16,
     pub exit: bool,
     pub config_error: String,
     pub generation: u64,
@@ -262,6 +316,9 @@ pub struct App {
     pub session: String,
     /// A session picked in /sessions; the event loop switches to it.
     pub switch: Option<String>,
+    /// With `switch`: the thread to open there, and whether to review its
+    /// request (another session's row in the left pane).
+    pub switch_to: Option<(usize, bool)>,
     /// Sessions open in this koyori, this one first, with their running
     /// turns and pending approvals (the event loop sets these).
     pub sessions: Vec<(String, usize, usize)>,
@@ -1143,42 +1200,31 @@ impl App {
         }
         Ok(())
     }
-    /// Runs with the terminal handed over (see main::outside).
-    pub fn run_outside(&mut self, job: Suspend) -> Result<()> {
-        match job {
-            Suspend::Install(i) => {
-                let result = harness::run_installer(&harness::KNOWN[i]);
-                match &result {
-                    Ok(s) => println!("\n{s}"),
-                    Err(e) => println!("\n{e}"),
-                }
-                println!("Press Enter to return to koyori");
-                let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
-                self.notice = result?;
-                Ok(())
-            }
+    /// What `job` runs in the terminal: the prompt goes to a private file
+    /// for the editor first.
+    pub fn begin_outside(&mut self, job: Suspend) -> Result<Outside> {
+        Ok(match job {
+            Suspend::Install(i) => Outside::Install(i),
             Suspend::Editor => {
                 let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?)
                     .join("koyori");
                 let path = dir.join(format!("{}-{}.md", self.session, engine::id()));
                 std::fs::write(&path, self.draft.text())?;
-                let editor = env::var("VISUAL")
-                    .or_else(|_| env::var("EDITOR"))
-                    .unwrap_or_else(|_| "vi".into());
-                let mut words = editor.split_whitespace();
-                let program = words.next().context("empty $EDITOR")?.to_owned();
-                let status = std::process::Command::new(&program)
-                    .args(words)
-                    .arg(&path)
-                    .status();
+                Outside::Editor(path)
+            }
+        })
+    }
+    /// After the terminal came back: `result` is what ran there.
+    pub fn end_outside(&mut self, job: Outside, result: Result<String>) -> Result<()> {
+        match job {
+            Outside::Install(_) => {
+                self.notice = result?;
+                Ok(())
+            }
+            Outside::Editor(path) => {
                 let text = std::fs::read_to_string(&path);
                 let _ = std::fs::remove_file(&path);
-                let status = status.with_context(|| format!("could not start {program}"))?;
-                ensure!(
-                    status.success(),
-                    "{program} exited with {status}; prompt unchanged"
-                );
+                result?;
                 let text = text?;
                 let text = text.strip_suffix('\n').unwrap_or(&text);
                 ensure!(text.len() <= vim::LIMIT, "Edit limit · 64 KiB draft");
@@ -1253,7 +1299,7 @@ impl App {
                 self.overlay(Mode::Board)
             }
             Files => {
-                self.files.refresh()?;
+                self.files.refresh(&self.project)?;
                 self.overlay(Mode::Files)
             }
             Worktree | Recover => {
@@ -1445,7 +1491,12 @@ impl App {
                 }
             }
             Quit => {
-                if db.live() || self.other_running > 0 || self.sessions.iter().any(|s| s.1 > 0) {
+                // A service window only detaches: the work goes on without it.
+                if !host::service()
+                    && (db.live()
+                        || self.other_running > 0
+                        || self.sessions.iter().any(|s| s.1 > 0))
+                {
                     self.ask(Ask::Quit)
                 } else {
                     self.exit = true
@@ -1825,7 +1876,7 @@ impl App {
                             self.exit = true
                         }
                         Ask::Trust => {
-                            harness::trust(&self.state, &env::current_dir()?.canonicalize()?)?;
+                            harness::trust(&self.state, &self.project.canonicalize()?)?;
                             self.options = Some(cfg.claude.clone());
                             self.notice = "Trusted this folder".into();
                             if let Some(a) = self.after_trust.take() {
@@ -1879,7 +1930,7 @@ impl App {
                         if let Some(target) = self.line.strip_prefix("open ") {
                             let (path, line) =
                                 target.rsplit_once(':').context("Expected file:line")?;
-                            return self.bridge.jump(path, line.parse()?);
+                            return self.bridge.jump(&self.project, path, line.parse()?);
                         }
                         if self.line == "discard" {
                             db.save_work("", 0)?;

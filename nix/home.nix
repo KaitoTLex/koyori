@@ -44,6 +44,8 @@ in {
       harness = optional (types.enum [ "auto" "claude" "agy" "codex" "dsh" "fake" ]);
       remote_interrupt = optional types.bool;
       remote_todo = optional types.bool;
+      # false: every launch runs standalone instead of attaching to the service.
+      service = optional types.bool;
       claude.model = optional types.str;
       docs = option (types.attrsOf (types.either types.str types.int)) {};
     };}) {};

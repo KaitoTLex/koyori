@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as root:
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 20, 45, 0, 0))
     sock = home/'koyori/demo.sock'
     def start():
-        return sp.Popen([binary, '--session', 'demo'], cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=setup)
+        return sp.Popen([binary, '--standalone', '--session', 'demo'], cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=setup)
     def cli(*args, code=0):
         r = sp.run([binary, *args, '--session', 'demo'], cwd=root, env=env, capture_output=True, timeout=4)
         assert r.returncode == code, (args, r)

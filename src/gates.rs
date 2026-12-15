@@ -137,6 +137,8 @@ struct Size {
 }
 pub struct Monitor {
     pub rules: Rules,
+    /// The thread's project: paths are matched relative to it.
+    root: PathBuf,
     start: Instant,
     spent: (u64, u64),
     requested: Size,
@@ -147,8 +149,13 @@ pub struct Monitor {
 }
 impl Monitor {
     pub fn new(rules: Rules, db: &Store) -> Result<Self> {
+        let root = match db.root() {
+            Some(root) => root.to_path_buf(),
+            None => env::current_dir()?,
+        };
         Ok(Self {
             rules,
+            root,
             start: Instant::now(),
             spent: db.spent()?,
             requested: Size::default(),
@@ -248,10 +255,9 @@ impl Monitor {
                     .as_str()
                     .or_else(|| input["notebook_path"].as_str())
                     .unwrap_or("?");
-                let cwd = env::current_dir()?;
                 let path = Path::new(path);
                 let rel = path
-                    .strip_prefix(cwd)
+                    .strip_prefix(&self.root)
                     .unwrap_or(path)
                     .components()
                     .collect::<PathBuf>();

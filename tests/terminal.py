@@ -17,7 +17,7 @@ def exercise(home,width,enhanced):
     resize(width)
     def child():
         os.setsid();fcntl.ioctl(0,termios.TIOCSCTTY,0)
-    def start():return subprocess.Popen([BIN],cwd=home,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
+    def start():return subprocess.Popen([BIN,'--standalone'],cwd=home,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=child)
     output=bytearray()
     def drain():
         while select.select([master],[],[],0)[0]:output.extend(os.read(master,65536))

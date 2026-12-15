@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         fcntl.ioctl(0,termios.TIOCSCTTY,0)
     def start(width):
         fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',30,width,0,0))
-        return subprocess.Popen([binary],cwd=tmp,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
+        return subprocess.Popen([binary,'--standalone'],cwd=tmp,env=env,stdin=slave,stdout=slave,stderr=slave,preexec_fn=setup)
     output=bytearray()
     def drain():
         while select.select([master],[],[],0)[0]: output.extend(os.read(master,65536))

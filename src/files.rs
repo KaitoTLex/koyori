@@ -11,14 +11,17 @@ use std::{
     },
 };
 
-pub(super) fn snapshot(path: &str) -> Result<Vec<String>> {
-    preview(&pin(path)?)
+/// A file's lines, `path` relative to the project `root`.
+pub(super) fn snapshot(root: &Path, path: &str) -> Result<Vec<String>> {
+    preview(&pin(root, path)?)
 }
 pub(super) fn safe(c: char) -> bool {
     !c.is_control()
         && !matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
 }
-fn pin(path: &str) -> Result<File> {
+/// Open `path` beneath the project `root`, never through the process cwd:
+/// one koyori serves windows in several projects.
+fn pin(root: &Path, path: &str) -> Result<File> {
     if path != "." {
         ensure!(
             engine::git::allowed(path)?
@@ -33,14 +36,19 @@ fn pin(path: &str) -> Result<File> {
         );
     }
     let name = std::ffi::CString::new(path)?;
-    // CWD is set once at startup. Resolve the entire path in one syscall.
+    let dir = if root.as_os_str().is_empty() {
+        None
+    } else {
+        Some(File::open(root)?)
+    };
+    // Resolve the entire path beneath the project in one syscall.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
-            libc::AT_FDCWD,
+            dir.as_ref().map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd),
             name.as_ptr(),
             &how,
             std::mem::size_of_val(&how),
@@ -80,6 +88,8 @@ fn preview(f: &File) -> Result<Vec<String>> {
 }
 #[derive(Default)]
 pub struct Browser {
+    /// The project browsed; `dir` is relative to it.
+    pub root: PathBuf,
     dir: String,
     entries: Vec<(bool, String)>,
     partial: bool,
@@ -118,19 +128,20 @@ impl Browser {
             dir.len() < 2048 && dir.matches('/').count() <= 32,
             "Directory depth limit"
         );
-        let fd = pin(dir.strip_suffix('/').unwrap_or("."))?;
+        let fd = pin(&self.root, dir.strip_suffix('/').unwrap_or("."))?;
         let mut items = Vec::new();
         let mut iter = std::fs::read_dir(pinned(&fd))?;
         for entry in iter.by_ref().take(1024).flatten() {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if let Ok(f) = pin(&format!("{dir}{name}")) {
+            if let Ok(f) = pin(&self.root, &format!("{dir}{name}")) {
                 items.push((!f.metadata()?.is_dir(), name));
             }
         }
         items.sort();
         *self = Self {
+            root: std::mem::take(&mut self.root),
             dir,
             entries: items,
             partial: iter.next().is_some(),
@@ -138,7 +149,15 @@ impl Browser {
         };
         Ok(())
     }
-    pub fn refresh(&mut self) -> Result<()> {
+    /// Reload the listing of `root`, the open thread's project: starting at
+    /// its top when the project changed.
+    pub fn refresh(&mut self, root: &Path) -> Result<()> {
+        if self.root != root {
+            *self = Self {
+                root: root.to_path_buf(),
+                ..Default::default()
+            };
+        }
         let prior = self.path().ok();
         let filter = self.filter.clone();
         if self.load(self.dir.clone()).is_err() {
@@ -176,7 +195,7 @@ impl App {
         }
         if k.code == Char('@') {
             let p = b.path()?;
-            ensure!(pin(&p)?.metadata()?.is_file(), "Select a file");
+            ensure!(pin(&b.root, &p)?.metadata()?.is_file(), "Select a file");
             self.mode = Mode::Draft;
             if self.draft.mode() != vim::Mode::Insert {
                 self.draft.edit_normal();
@@ -189,7 +208,7 @@ impl App {
         if k.code == Char('e') && self.embedded {
             return self
                 .bridge
-                .jump(&b.path()?, if viewing { b.top + 1 } else { 1 });
+                .jump(&b.root, &b.path()?, if viewing { b.top + 1 } else { 1 });
         }
         let max = b
             .lines
@@ -208,7 +227,7 @@ impl App {
             Left | Char('h') if viewing => b.col = b.col.saturating_sub(12),
             Right | Char('l') if viewing => b.col = (b.col + 12).min(131072),
             Char('r') if viewing => {
-                b.lines = Some(preview(&pin(&b.path()?)?)?);
+                b.lines = Some(preview(&pin(&b.root, &b.path()?)?)?);
                 b.top = 0;
             }
             _ if viewing => (),
@@ -222,7 +241,10 @@ impl App {
                 b.typing = true;
                 b.selected = 0
             }
-            Char('r') => b.refresh()?,
+            Char('r') => {
+                let root = b.root.clone();
+                b.refresh(&root)?
+            }
             Char('h') | Backspace | Left => {
                 let parent = b
                     .dir
@@ -233,7 +255,7 @@ impl App {
             }
             Enter | Right | Char('l') => {
                 let p = b.path()?;
-                let f = pin(&p)?;
+                let f = pin(&b.root, &p)?;
                 if f.metadata()?.is_dir() {
                     b.load(format!("{p}/"))?
                 } else {

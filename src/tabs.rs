@@ -21,6 +21,15 @@ struct Split {
     second: usize,
     vertical: bool,
 }
+/// One window's place in a session: the thread it shows, its split, its
+/// side panes and the inbox as it last drew it (see view.rs).
+#[derive(Default)]
+pub struct Place {
+    active: usize,
+    split: Option<Split>,
+    side: Side,
+    inbox: Vec<side::InboxRow>,
+}
 pub struct Deck {
     session: String,
     state: PathBuf,
@@ -35,6 +44,10 @@ pub struct Deck {
     polled: Option<Instant>,
     /// The inbox as last drawn, for keys in the left pane.
     inbox: Vec<side::InboxRow>,
+    /// Threads and requests of the other open sessions, for the left pane
+    /// (the host sets them before each draw).
+    pub others: Vec<side::ThreadRow>,
+    pub others_inbox: Vec<side::InboxRow>,
 }
 
 /// A new thread like `source`: same project, trust, agent, model, effort and lane.
@@ -153,6 +166,8 @@ impl Deck {
             elsewhere: vec![],
             polled: None,
             inbox: vec![],
+            others: vec![],
+            others_inbox: vec![],
         };
         let here = db.root().map(Path::to_path_buf);
         for (project, number) in db.session_threads(session)? {
@@ -522,15 +537,63 @@ impl Deck {
             }
         }
     }
+    /// The window leaving: its place, with the deck's own panes left blank.
+    pub fn take_place(&mut self) -> Place {
+        Place {
+            active: self.active,
+            split: self.split.take(),
+            side: std::mem::take(&mut self.side),
+            inbox: std::mem::take(&mut self.inbox),
+        }
+    }
+    /// A window coming back to its place (or the thread it showed, if gone).
+    pub fn put_place(&mut self, p: Place, app: &mut App, db: &mut Store) {
+        self.focus_quiet(p.active, app, db);
+        let numbers = self.numbers();
+        self.split = p
+            .split
+            .filter(|s| numbers.contains(&s.first) && numbers.contains(&s.second));
+        self.side = p.side;
+        self.inbox = p.inbox;
+    }
+    /// Make thread `n` the active pair, carrying nothing: the host moves
+    /// views and seats itself (view.rs).
+    fn focus_quiet(&mut self, n: usize, app: &mut App, db: &mut Store) {
+        if let Some(p) = self.parked.iter_mut().find(|p| p.number == n) {
+            swap(app, &mut p.app);
+            swap(db, &mut p.db);
+            swap(&mut self.active, &mut p.number);
+        }
+    }
+    /// Open thread `n`, as Enter on its row does; false if there is none.
+    pub fn open_thread(&mut self, n: usize, app: &mut App, db: &mut Store) -> bool {
+        if n != self.active {
+            if !self.parked.iter().any(|p| p.number == n) {
+                return false;
+            }
+            self.focus(n, app, db, false);
+        }
+        true
+    }
+    /// Every thread's App, by thread ID: the active one first.
+    pub fn each(&mut self, app: &mut App, db: &Store, mut f: impl FnMut(&str, &mut App)) {
+        f(&db.thread, app);
+        for p in &mut self.parked {
+            f(&p.db.thread, &mut p.app);
+        }
+    }
     fn focus(&mut self, n: usize, app: &mut App, db: &mut Store, keep_mode: bool) {
         if let Some(p) = self.parked.iter_mut().find(|p| p.number == n) {
-            // These belong to the terminal, not a conversation.
+            // These belong to the terminal, not a conversation (view::Seat).
             app.bridge.invalidate_edit();
             swap(&mut app.editor, &mut p.app.editor);
             swap(&mut app.bridge, &mut p.app.bridge);
             swap(&mut app.generation, &mut p.app.generation);
             swap(&mut app.config_error, &mut p.app.config_error);
             swap(&mut app.width, &mut p.app.width);
+            swap(&mut app.height, &mut p.app.height);
+            swap(&mut app.embedded, &mut p.app.embedded);
+            swap(&mut app.in_vim, &mut p.app.in_vim);
             let mode = app.mode;
             swap(app, &mut p.app);
             // Moving between threads keeps reading or typing, as Vim keeps Normal.
@@ -986,13 +1049,33 @@ impl Deck {
         }
         Ok(true)
     }
+    /// The selected row's thread in this session (not another session's).
     fn selected_thread(&self) -> Option<usize> {
         match self.side.selected()? {
             side::Target::Thread(n) => Some(*n),
-            side::Target::Inbox(i) => self.inbox.get(*i)?.number,
+            side::Target::Inbox(i) => self.inbox.get(*i).filter(|r| r.session.is_none())?.number,
+            side::Target::Elsewhere(..) => None,
         }
     }
     fn activate(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        // Another session's thread or request: the window goes there.
+        let away = match self.side.selected() {
+            Some(side::Target::Elsewhere(s, n)) => Some((s.clone(), Some((*n, false)))),
+            Some(side::Target::Inbox(i)) => self.inbox.get(*i).and_then(|r| {
+                let review = r.kind == side::Kind::Approval;
+                r.session
+                    .clone()
+                    .filter(|_| r.number.is_some())
+                    .map(|s| (s, r.number.map(|n| (n, review))))
+            }),
+            _ => None,
+        };
+        if let Some((session, to)) = away {
+            self.side.go(Pane::Center, app);
+            app.switch = Some(session);
+            app.switch_to = to;
+            return Ok(());
+        }
         let kind = match self.side.selected() {
             Some(side::Target::Inbox(i)) => self.inbox.get(*i).map(|r| r.kind),
             _ => None,
@@ -1190,7 +1273,31 @@ impl Deck {
     pub fn status(&self) -> serde_json::Value {
         json!(self.parked.iter().map(|p|json!({"tab":p.number,"thread":p.db.thread,"running":p.db.live(),"approvals":p.app.approvals(),"last":p.db.history().last().map(|t|&t.state),"parent":p.app.parent,"agent":p.app.agent,"job":p.app.job,"project":p.app.project,"effort":p.app.effort})).collect::<Vec<_>>())
     }
-    fn rows(&self, app: &App, db: &Store) -> Vec<side::ThreadRow> {
+    /// Requests waiting in this session's threads, as another window's inbox
+    /// lists them: Enter there switches to `session` and reviews.
+    pub fn asks(&self, app: &App, session: &str) -> Vec<side::InboxRow> {
+        let mut out = vec![];
+        for (number, a) in self
+            .parked
+            .iter()
+            .map(|p| (p.number, &p.app))
+            .chain(std::iter::once((self.active, app)))
+        {
+            if let Some(run) = &a.run {
+                for r in &run.requests {
+                    out.push(side::InboxRow {
+                        number: Some(number),
+                        kind: side::Kind::Approval,
+                        text: r.summary(),
+                        card: None,
+                        session: Some(session.to_owned()),
+                    });
+                }
+            }
+        }
+        out
+    }
+    pub fn rows(&self, app: &App, db: &Store) -> Vec<side::ThreadRow> {
         let mut out: Vec<side::ThreadRow> = self
             .parked
             .iter()
@@ -1248,6 +1355,7 @@ impl Deck {
                     unread: (a.unread && number != self.active && !d.live())
                         .then(|| d.history().last().is_some_and(|t| t.state == "failed")),
                     started: a.started,
+                    session: None,
                 }
             })
             .collect();
@@ -1442,7 +1550,16 @@ impl Deck {
         let threads = self.rows(app, db);
         if let Some(r) = left {
             self.inbox = self.inbox_rows(app, &threads);
-            side::draw_left(f, r, &mut self.side, &self.inbox, &threads, &colors);
+            self.inbox.extend(std::mem::take(&mut self.others_inbox));
+            side::draw_left(
+                f,
+                r,
+                &mut self.side,
+                &self.inbox,
+                &threads,
+                &self.others,
+                &colors,
+            );
         }
         if let Some(r) = right {
             let title = threads

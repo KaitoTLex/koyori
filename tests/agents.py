@@ -60,7 +60,7 @@ def launch(home, width=160, args=(), project='demo', extra=None):
     def child():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    p = subprocess.Popen([BIN, *args], cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child)
+    p = subprocess.Popen([BIN, '--standalone', *args], cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child)
     screen = Screen(48, width)
     stop = threading.Event()
     def drain():
