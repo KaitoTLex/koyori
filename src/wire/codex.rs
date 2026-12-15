@@ -75,6 +75,8 @@ const QUIET: [&str; 9] = [
     "turn/diff/updated",
     "account/rateLimits/updated",
 ];
+/// The feature that lets Codex ask questions outside its Plan mode.
+const QUESTIONS: &str = "features.default_mode_request_user_input";
 /// Codex gives MCP servers a short environment allowlist; koyori's needs its own.
 const FORWARD: [&str; 8] = [
     "KOYORI_SESSION",
@@ -115,14 +117,17 @@ fn settings(launch: &Launch, cwd: &str) -> Result<(Vec<String>, V)> {
     if let Some(m) = &launch.model {
         thread["model"] = json!(m);
     }
+    // Outside its Plan mode Codex offers request_user_input only with this
+    // feature; the dotted key leaves the user's other features as they are.
+    thread["config"] = json!({ QUESTIONS: true });
     if let Some(m) = &launch.mcp {
         let env: serde_json::Map<String, V> =
             m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         // Thread config goes over stdin, keeping the server's env out of argv.
-        thread["config"] = json!({"mcp_servers":{"koyori":{
+        thread["config"]["mcp_servers"] = json!({"koyori":{
             "command":m.exe.to_str().context("non UTF8 koyori path")?,
             "args":["mcp"],"env":env,"env_vars":FORWARD,
-            "tool_timeout_sec":3600,"default_tools_approval_mode":"approve"}}});
+            "tool_timeout_sec":3600,"default_tools_approval_mode":"approve"}});
     }
     Ok((vec!["app-server".into()], thread))
 }
@@ -482,7 +487,8 @@ impl Run {
         }
         Ok(())
     }
-    /// Server requests: command and file change approvals go to the review queue.
+    /// Server requests: command and file change approvals go to the review
+    /// queue, questions to the question card.
     fn codex_request(&mut self, db: &mut Store, method: &str, rpc: &V, p: &V) -> Result<()> {
         ensure!(
             rpc.is_i64() || rpc.is_u64() || rpc.as_str().is_some_and(|s| s.len() <= 200),
@@ -491,8 +497,9 @@ impl Run {
         let edit = match method {
             "item/fileChange/requestApproval" => true,
             "item/commandExecution/requestApproval" => false,
+            "item/tool/requestUserInput" => return self.codex_question(db, rpc, p),
             _ => {
-                // No user input, elicitation, permission grants or client tools are offered.
+                // No elicitation, permission grants or client tools are offered.
                 let reply =
                     json!({"id":rpc,"error":{"code":-32601,"message":"not offered by koyori"}});
                 return self.io.send(reply);
@@ -577,8 +584,43 @@ impl Run {
             input,
             rpc: Some(rpc.clone()),
             options,
+            sheet: None,
         });
         self.refresh(db)
+    }
+    /// request_user_input: the question card, answered once with what the
+    /// user picked or typed. Questions it can't show are refused, which
+    /// Codex takes as no answers.
+    fn codex_question(&mut self, db: &mut Store, rpc: &V, p: &V) -> Result<()> {
+        let Some(sheet) = question::Sheet::from_codex(p) else {
+            let reply =
+                json!({"id":rpc,"error":{"code":-32602,"message":"questions koyori can't show"}});
+            return self.io.send(reply);
+        };
+        self.codex().asks += 1;
+        let rid = format!("ask{}", self.codex().asks);
+        ensure!(
+            self.requests.len() < 16 && self.codex().asks < 256,
+            "too many approvals"
+        );
+        let detail = ascii(p)?;
+        self.emit(
+            db,
+            "approval",
+            &format!("\nQuestion {rid} · {} · :review\n", sheet.headline()),
+        )?;
+        self.requests.push_back(Request {
+            name: "question".into(),
+            tool_id: None,
+            id: rid,
+            detail,
+            allow: false,
+            input: V::Null,
+            rpc: Some(rpc.clone()),
+            options: vec![],
+            sheet: Some(sheet),
+        });
+        Ok(())
     }
     /// Notifications; `Some` ends this poll with the turn's outcome.
     fn codex_note(
@@ -881,7 +923,8 @@ mod tests {
         assert_eq!(args, ["app-server"]);
         assert_eq!(
             thread,
-            json!({"cwd":"/p","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"read-only"})
+            json!({"cwd":"/p","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"read-only",
+                "config":{"features.default_mode_request_user_input":true}})
         );
     }
     #[test]
@@ -901,7 +944,7 @@ mod tests {
         assert_eq!(
             thread,
             json!({"cwd":"/srv/repo","approvalPolicy":"never","sandbox":"danger-full-access",
-                "model":"gpt-test","config":{"mcp_servers":{"koyori":{
+                "model":"gpt-test","config":{"features.default_mode_request_user_input":true,"mcp_servers":{"koyori":{
                 "command":"/nix/store/x-koyori/bin/koyori","args":["mcp"],
                 "env":{"KOYORI_TOKEN":"s3cret \"q\" 'x'"},"env_vars":FORWARD,
                 "tool_timeout_sec":3600,"default_tools_approval_mode":"approve"}}}})

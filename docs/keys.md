@@ -110,7 +110,7 @@ Each thread has a lane, saved with it. The bar left of the prompt and the label 
 | Lane | Color | Enter sends |
 |---|---|---|
 | Build | green (Base16 0B) | the prompt to the thread's agent |
-| Plan | pink (0D) | the prompt to the agent behind a short plan note. Requests to edit files or run commands are declined at once; the turn never uses a CLI's bypass mode, even when prompts are skipped ([per harness](harnesses.md#run-modes-per-harness-current)) |
+| Plan | pink (0D) | the prompt to the agent behind a short plan note. Requests to edit files or run commands are declined at once, while the agent's [questions](#question-card) still reach you; the turn never uses a CLI's bypass mode, even when prompts are skipped ([per harness](harnesses.md#run-modes-per-harness-current)) |
 | Docs | purple (0E) | a question to the Docs companion; the conversation area shows the Docs pages |
 
 Tab and Shift-Tab cycle Build → Plan → Docs in the prompt and while reading. `/build`, `/plan` and `/docs` (leader `d`, `:toggle-docs`) switch directly; `/docs` and leader `d` toggle between Docs and Build. Those commands put the caret in the prompt unless `vim = true`; Tab keeps the mode. New threads take the current lane, but Docs opens them in Build; subagents always start in Build. Docs keep documenting finished turns while the Docs lane or the right pane is on screen and the terminal has focus.
@@ -136,7 +136,7 @@ Ctrl-X in the prompt, as opencode's leader; Space while reading, where Ctrl-X wo
 | `n` | new thread | `f` | files |
 | `m` | model and harness menu | `g` | git diff |
 | `A` | [Agents screen](#agents-screen) | `t` | terminal |
-| `@` | dispatch a subagent: agent picker | `r` | review the pending approval |
+| `@` | dispatch a subagent: agent picker | `r` | review the pending approval, or answer the agent's [question](#question-card) |
 | `h` · `l` | focus the left · right [side pane](#side-panes) | `x` | interrupt, with its subagents |
 | `j` · `k` | pane below · above | `P` | project menu |
 | `b` | show or hide the side panes | `?` | help: every key |
@@ -155,17 +155,17 @@ With `vim = true` also `v` (Edit), `ss` (send) and `sn` (newline). In the embedd
 
 ## Side panes
 
-From 118 columns the left pane (32 columns) sits beside the conversation; from 150 columns the right pane (36 columns) too, unless the conversation is split, which takes its room. They show beside the conversation, menus, help, the Agents screen and review cards, not beside full-screen panels. Leader `b` (`/sidebar`) hides or shows them. When a pane is hidden or does not fit, leader `h` or `l` draws it over the conversation until focus leaves it. With the panes on screen the row above the conversation drops the thread, background, inbox and activity counts they already show.
+From 118 columns the left pane (32 columns) sits beside the conversation; from 150 columns the right pane (36 columns) too, unless the conversation is split, which takes its room. They show beside the conversation, menus, help, the Agents screen and review and question cards, not beside full-screen panels. Leader `b` (`/sidebar`) hides or shows them. When a pane is hidden or does not fit, leader `h` or `l` draws it over the conversation until focus leaves it. With the panes on screen the row above the conversation drops the thread, background, inbox and activity counts they already show.
 
 Leader `h` focuses the left pane and leader `l` the right one; leader `l` from the left pane, or `h` from the right one, returns to the conversation. A focused pane takes plain keys; the leader, Ctrl-P and other modified keys work as usual. Focus returns to the prompt or to reading mode, whichever it came from.
 
-**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number; a turn of another session in the same project is named `NAME #n`, and Enter on it switches to that session. Then **Recents** with its count: every thread of the session as a tree, under purple project names when threads span several projects (with one project the names are left out; the right pane shows it) with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
+**Left pane.** First the inbox: approvals and agents' questions from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number; a turn of another session in the same project is named `NAME #n`, and Enter on it switches to that session. Then **Recents** with its count: every thread of the session as a tree, under purple project names when threads span several projects (with one project the names are left out; the right pane shows it) with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (opencode's braille spinner while it works, ◌ queued, ⚠ needs approval, a pink • for work finished out of view and not yet opened, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs. The pane is raised (base01), as opencode's tab rail, and its rows animate as opencode's vertical tabs: light sweeps across a working row and its spinner brightens as it passes, the left edge flashes when work starts or stops, a row that finishes out of view pulses once and keeps a pink glow until you open it, and the glow then spreads and fades while the dot dissolves.
 
 | Key | Action |
 |---|---|
 | `j` `k`, ↓ ↑ | move |
 | `g` `G`, Home End | first · last row |
-| Enter, `o` | open the thread; an approval also opens its review card, a gate or proposal the inbox board |
+| Enter, `o` | open the thread; an approval also opens its review card, a question its question card, a gate or proposal the inbox board |
 | `p` | paste a finished subagent's result into its parent's prompt, which must be empty |
 | `x` | stop the thread and its subagents |
 | `d` | dismiss a finished or failed notice; approvals, gates and proposals need an answer |
@@ -209,6 +209,22 @@ Each thread has a reasoning effort, saved with it: the CLI's default (none set),
 
 Claude Code receives `--effort LEVEL`. Codex receives the turn's `effort`: koyori reads `model/list` for the levels the thread's model supports and sends the nearest (`max` becomes `xhigh` for a model it can't find). Antigravity receives `session/set_config_option` on the session's `thought_level` option with the nearest offered value. A level that isn't offered as such starts the answer with a note saying what was used instead. Fake ignores the setting. New threads keep the current thread's effort; threads and subagents started on a roster agent take the agent's `effort`.
 
+## Question card
+
+When Claude Code (AskUserQuestion) or Codex (request_user_input) asks you something in the middle of a turn, the turn waits and a banner above the prompt reads `HARNESS asks · HEADER: QUESTION`; the thread shows ⚠ in Recents and the question sits in the inbox. Questions come even when permission prompts are skipped and in the Plan lane: they are not permissions. Leader `r`, `/review` or Enter on the inbox row opens the card, one question at a time: its header, the question, the choices with their descriptions, and **Other** for an answer of your own (Codex masks a secret answer as dots and keeps it out of the transcript).
+
+| Key | Action |
+|---|---|
+| ↑ ↓, `k` `j`, Ctrl-P Ctrl-N | move between the choices and Other |
+| Space | pick the choice; where several may be picked (□), toggle it |
+| `1`–`9` | pick that choice; with one pick (○) this also moves on |
+| Enter | pick the focused choice and move on (with several picked, just move on); on Other, start typing |
+| ← → , `h` `l`, Tab Shift-Tab | previous · next question |
+| `X` | decline to answer, after `y`/`n` |
+| Esc, Ctrl-C | close the card; the answers wait there until you reopen it |
+
+Typing on Other: Enter keeps the answer and moves on, Backspace and Ctrl-U edit, Esc stops typing, ↑ or Tab leave the field; paste works. After the last unanswered question the card lists every answer and asks `y` send · `n` back; focus loss or resize drops back to the card. The transcript records the question, then `Answered ID · HEADER: ANSWER …` or `Declined ID`.
+
 ## Menus, forms and confirmations
 
 - List menus: the palette (Ctrl-P), the model menu (leader `m`, `/model`, `:harness`), the connect menu (leader `c`, `/connect`), the project menu (leader `P`, `/project`), the dispatch picker (leader `@`, `/subagent`), a gateway's catalog and the harness list of a new agent. Type to filter (fuzzy; names that start with the text first, then names containing it, then the rest; section titles hide while filtering), ↑/↓, Tab/Shift-Tab, Ctrl-P/Ctrl-N or Ctrl-K/Ctrl-J move, PageUp/PageDown jump eight rows, Home/End, Enter chooses, Backspace and Ctrl-U edit the filter, Esc or Ctrl-C closes.
@@ -219,7 +235,7 @@ Claude Code receives `--effort LEVEL`. Codex receives the turn's `effort`: koyor
 - Connect form: one field per step. Enter confirms a required field and saves after the last one, Shift-Tab or ↑ goes back, Ctrl-U clears the field, Esc or Ctrl-C cancels. Secrets show as dots; paste works.
 - Effort list (`/effort`): the CLI's default and the five levels, the current one marked; Enter sets it for this thread.
 - Confirmations (quit, trust, install, skipping permission prompts, clearing the left pane): `y` confirms; `n` or Esc cancels, and so do focus loss and resize. Other keys, Enter included, do nothing.
-- Panels keep their single-letter keys (README [project controls](../README.md#project-controls)): Files (`@` puts the selected path in the prompt as literal text), Terminal (Ctrl-] then `.` leaves capture), Todos/Inbox/Activity, Diff (`1`–`4` scope, `[` `]` hunks), `/worktrees` (`j`/`k`) and the review card (`j`/`k`, `A`/`X`, then `y`/`n`). Docs is a [lane](#lanes), not a panel.
+- Panels keep their single-letter keys (README [project controls](../README.md#project-controls)): Files (`@` puts the selected path in the prompt as literal text), Terminal (Ctrl-] then `.` leaves capture), Todos/Inbox/Activity, Diff (`1`–`4` scope, `[` `]` hunks), `/worktrees` (`j`/`k`), the review card (`j`/`k`, `A`/`X`, then `y`/`n`) and the [question card](#question-card). Docs is a [lane](#lanes), not a panel.
 
 ## Vim editing (opt-in)
 
@@ -326,7 +342,7 @@ Control `status` reports the source as `theme`: `mono`, `base16`, `editor`, `koy
 
 | Base16 | Role | koyori (dark, truecolor) | Neovim source (koyori.nvim) | `terminal` source |
 |---|---|---|---|---|
-| 00, 01, 02 | canvas, raised prompt and popups, selection | default background, #2B2231, #47334F | Normal.bg, NormalFloat.bg, Visual.bg | default background; indexed 236, 238 (light 254, 251) |
+| 00, 01, 02 | canvas, raised prompt, popups and left pane, selection | default background, #2B2231, #47334F | Normal.bg, NormalFloat.bg, Visual.bg | default background; indexed 236, 238 (light 254, 251) |
 | 03, 04, 05 | muted, secondary text and key descriptions, body | #6E5C79, #A796B5, default foreground | Comment, LineNr, Normal.fg | indexed 243, 250 (light 245, 240); default foreground |
 | 06, 07 | emphasis, strongest text | #FFBDE1, #FFFFFF | Title, Bold | default foreground |
 | 08, 09, 0A | error/removal, pending, warning | #FF6188, #FFAB70, #FFD787 | DiagnosticError, Constant, DiagnosticWarn | ANSI red, yellow, yellow |

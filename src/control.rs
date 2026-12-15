@@ -429,6 +429,7 @@ pub fn route(
             "single"
         });
         result["held"] = json!(db.held().ok());
+        result["question"] = a.question_status();
         result["remote_todo"] = json!(c.remote_todo && a.config_error.is_empty());
         result["remote_interrupt"] = json!(
             c.remote_interrupt

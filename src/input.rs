@@ -15,6 +15,8 @@ pub enum Mode {
     Form,
     Review,
     Decision(bool),
+    /// The question card: an agent's questions for the user.
+    Question,
     Help,
     Diff,
     Projects,
@@ -587,6 +589,7 @@ impl App {
             Mode::Form => "Connect",
             Mode::Review => "Review",
             Mode::Decision(_) => "Decision",
+            Mode::Question => "Question",
             Mode::Command => "Command",
             Mode::Search(_) => "Search",
             Mode::Help => "Help",
@@ -682,6 +685,10 @@ impl App {
         }
         if self.mode == Mode::Form {
             self.form.paste(&s);
+            return;
+        }
+        if self.mode == Mode::Question {
+            self.ask_paste(&s);
             return;
         }
         if self.mode == Mode::Menu {
@@ -1339,12 +1346,13 @@ impl App {
             PageDown => self.scroll_by(false, self.half()),
             PageUp => self.scroll_by(true, self.half()),
             ReviewRequest => {
-                let target = self.front().context("no pending approval")?.id.clone();
+                let r = self.front().context("no pending approval")?;
+                let (target, ask) = (r.id.clone(), r.sheet.is_some());
                 self.card = review::Card {
                     target,
                     ..Default::default()
                 };
-                self.overlay(Mode::Review)
+                self.overlay(if ask { Mode::Question } else { Mode::Review })
             }
             Dequeue => {
                 ensure!(self.draft.text().is_empty(), "Keep existing draft");
@@ -1697,6 +1705,7 @@ impl App {
             Files => return self.file_key(k),
             Menu => return self.menu_key(k, cfg, db),
             Form => return self.form_key(k, cfg, db),
+            Question => return self.ask_key(k, db),
             _ => (),
         }
         if self.mode == Board {

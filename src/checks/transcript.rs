@@ -154,20 +154,28 @@ fn reasoning_tools_and_text_apart() {
             .unwrap_or_else(|| panic!("{needle} missing"))
     };
     let cell = |needle: &str| term.backend().buffer()[at(needle)].clone();
-    // One reasoning block per run of lines: its first row carries the diamond.
+    // One reasoning block per run of lines, as opencode's: a header, done
+    // once something follows it, a blank row, then the text behind a bar.
     assert_eq!(
-        rows.iter().filter(|r| r.contains('◇')).count(),
+        rows.iter().filter(|r| r.ends_with("┃ Thought")).count(),
         2,
         "{rows:?}"
     );
+    let (_, header) = at("┃ Thought");
+    assert!(rows[header as usize + 1].is_empty(), "{rows:?}");
     assert!(
-        rows.iter().any(|r| r.ends_with("┊   then the tests")),
+        rows[header as usize + 2].ends_with("┃ check the parser"),
         "{rows:?}"
     );
+    assert!(
+        rows[header as usize + 3].ends_with("┃ then the tests"),
+        "{rows:?}"
+    );
+    assert!(!cell("check the parser").modifier.contains(Modifier::ITALIC));
     for (needle, role, attr) in [
-        ("┊", 3, Modifier::empty()),
-        ("◇", 6, Modifier::empty()),
-        ("check the parser", 4, Modifier::ITALIC),
+        ("┃ Thought", 1, Modifier::empty()),
+        ("Thought", 10, Modifier::empty()),
+        ("check the parser", 4, Modifier::empty()),
         ("✓", 11, Modifier::empty()),
         ("Read", 14, Modifier::BOLD),
         ("src/parser.rs", 6, Modifier::empty()),
@@ -184,4 +192,43 @@ fn reasoning_tools_and_text_apart() {
     // Text after reasoning starts its own paragraph.
     let (_, text) = at("The parser is fine");
     assert!(rows[text as usize - 1].is_empty(), "{rows:?}");
+}
+#[test]
+fn thinking_spins_then_says_how_long() {
+    let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    let mut app = App::default();
+    // Followed from before its reasoning began, so its block is timed.
+    let mut h = [turn("claude · opus · manual\n")];
+    paint(&mut term, &mut app, &h, false);
+    h[0].answer.push_str("\u{2234} weigh the options\n");
+    let rows = paint(&mut term, &mut app, &h, false);
+    let header = rows
+        .iter()
+        .find(|r| r.ends_with(" Thinking"))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    let glyph = header.trim_end_matches(" Thinking").chars().last().unwrap();
+    assert!(
+        anim::SPINNER.iter().any(|s| s.starts_with(glyph)),
+        "{header}"
+    );
+    assert!(header.trim_start().starts_with("┃ "), "{header}");
+    std::thread::sleep(std::time::Duration::from_millis(170));
+    let later = paint(&mut term, &mut app, &h, false);
+    let turned = later.iter().find(|r| r.ends_with(" Thinking")).unwrap();
+    assert_ne!(turned, header, "the spinner turns");
+    // Text ends the block: it reports how long it took.
+    h[0].answer.push_str("Pick the second.\n");
+    let rows = paint(&mut term, &mut app, &h, false);
+    let done = rows
+        .iter()
+        .find(|r| r.contains("┃ Thought · "))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert!(
+        done.ends_with("ms") && !rows.iter().any(|r| r.contains("Thinking")),
+        "{rows:?}"
+    );
+    // Never timed when first seen already thinking: no duration.
+    let mut other = App::default();
+    let rows = paint(&mut term, &mut other, &h, false);
+    assert!(rows.iter().any(|r| r.ends_with("┃ Thought")), "{rows:?}");
 }

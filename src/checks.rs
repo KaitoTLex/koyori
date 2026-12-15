@@ -123,6 +123,86 @@ fn prompt_first() {
     assert!(lookup("models").is_ok() && lookup("exit").is_ok());
 }
 #[test]
+fn question_card() {
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    let mut s = question::Sheet::from_codex(&serde_json::json!({"questions":[
+        {"id":"color","header":"Color","question":"Which color should the button be?","isOther":true,"isSecret":false,
+         "options":[{"label":"Pink","description":"warm and loud"},{"label":"Purple","description":"cool"}]},
+        {"id":"key","header":"Key","question":"Your API key?","isOther":false,"isSecret":true,"options":null}]}))
+    .unwrap();
+    let palette = [Color::Reset; 16];
+    let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    let mut card = review::Card::default();
+    let mut screen = |s: &question::Sheet, card: &review::Card| {
+        term.draw(|f| ui::question_card(f, s, card, "Codex", "", f.area(), &palette))
+            .unwrap();
+        let b = term.backend().buffer();
+        (0..20u16)
+            .map(|y| (0..60u16).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let text = screen(&s, &card);
+    for want in [
+        "Codex asks · 1/2",
+        "Color",
+        "Which color should the button be?",
+        "› ○ 1. Pink",
+        "warm and loud",
+        "○ 2. Purple",
+        "○ Other: type your own answer",
+        "0 of 2 answered",
+        "enter pick",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    // A phone-sized card keeps every key in view.
+    let mut narrow = Terminal::new(TestBackend::new(41, 14)).unwrap();
+    narrow
+        .draw(|f| ui::question_card(f, &s, &card, "Codex", "", f.area(), &palette))
+        .unwrap();
+    let b = narrow.backend().buffer();
+    let text: String = (0..14u16)
+        .map(|y| (0..41u16).map(|x| b[(x, y)].symbol()).collect::<String>() + "\n")
+        .collect();
+    for want in [
+        "enter pick  1-9 pick  X decline",
+        "↑↓ choose  ←→ question  esc back",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    // A secret answer shows as dots while it is typed and when confirmed.
+    s.pick();
+    s.show(1);
+    s.type_str("sk-123");
+    card.typing = true;
+    let text = screen(&s, &card);
+    assert!(
+        text.contains("› ● Other: ••••••") && text.contains("enter keep"),
+        "{text}"
+    );
+    card.typing = false;
+    card.confirm = Some(true);
+    let text = screen(&s, &card);
+    for want in [
+        "Send these answers?",
+        "Color",
+        "  Pink",
+        "Key",
+        "  ••••••••",
+        "y send  n back",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    card.confirm = Some(false);
+    let text = screen(&s, &card);
+    assert!(
+        text.contains("Decline to answer?") && text.contains("Codex is told you declined"),
+        "{text}"
+    );
+    assert!(!text.contains("sk-123"));
+}
+#[test]
 fn cells() {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     for width in [45, 160] {

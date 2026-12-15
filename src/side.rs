@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Clear},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -31,6 +31,8 @@ pub enum Glyph {
     Stopped,
 }
 pub struct ThreadRow {
+    /// The thread's ID, stable while numbers are reused.
+    pub id: String,
     pub number: usize,
     /// "3" for a thread, "3.1", "3.2" for its subagents, "3.1.1" deeper.
     pub label: String,
@@ -46,6 +48,101 @@ pub struct ThreadRow {
     pub lane: Lane,
     /// The harness's own subagents: what, finished.
     pub natives: Vec<(String, bool)>,
+    /// A turn is running.
+    pub busy: bool,
+    /// An approval waits for you.
+    pub attention: bool,
+    /// Finished out of view and not looked at since: Some(failed).
+    pub unread: Option<bool>,
+    /// When the running turn started.
+    pub started: Option<Instant>,
+}
+/// opencode's animation of one Recents row, as of its vertical session
+/// tabs (component/session-tabs.tsx): the pulse under it, and its marker's
+/// brightening when work starts or stops and its unread dot.
+pub struct Motion {
+    pulse: anim::Pulse,
+    /// Jumps to 0.85 when work starts or stops, then eases to 0 over 0.7 s.
+    ignition: anim::Tween,
+    /// The unread dot; it eases out over 0.18 s once you look.
+    unread: anim::Tween,
+    /// 0.7 while the open thread waits for you, else 1, over 0.2 s.
+    glow: anim::Tween,
+    runs: bool,
+    /// The glow's color slot, kept so a fading glow keeps the color it lit with.
+    hue: usize,
+    last: Instant,
+}
+/// A row's state as opencode's tab reads it.
+struct Status {
+    runs: bool,
+    complete: bool,
+    glows: bool,
+    dot: bool,
+    pending: bool,
+    hue: Option<usize>,
+}
+impl Status {
+    fn of(t: &ThreadRow) -> Self {
+        Self {
+            runs: t.busy && !t.attention,
+            complete: t.unread == Some(false) && !t.busy,
+            glows: t.attention || (!t.active && !t.busy && t.unread.is_some()),
+            dot: t.unread.is_some() && !t.busy && !t.attention,
+            pending: t.busy || t.attention,
+            hue: if t.unread == Some(true) && !t.attention {
+                Some(8)
+            } else if t.attention || t.unread.is_some() {
+                Some(theme::PRIMARY)
+            } else {
+                None
+            },
+        }
+    }
+}
+impl Motion {
+    fn new(t: &ThreadRow) -> Self {
+        let s = Status::of(t);
+        Self {
+            pulse: anim::Pulse::new(true, s.runs, s.complete && !t.attention, s.glows),
+            ignition: anim::Tween::new(0.0, 700.0),
+            unread: anim::Tween::new(if s.dot { 1.0 } else { 0.0 }, 180.0),
+            glow: anim::Tween::new(if t.active && t.attention { 0.7 } else { 1.0 }, 200.0),
+            runs: s.runs,
+            hue: s.hue.unwrap_or(theme::PRIMARY),
+            last: Instant::now(),
+        }
+    }
+    /// Time passes under the old state, then the row's present state applies.
+    fn update(&mut self, t: &ThreadRow, now: Instant) {
+        self.pulse
+            .advance(now.duration_since(self.last).as_secs_f64() * 1000.0);
+        self.last = now;
+        let s = Status::of(t);
+        self.pulse.set_active(s.runs);
+        self.pulse.set_complete(s.complete && !t.attention);
+        self.pulse.set_glow(s.glows);
+        if s.runs != self.runs {
+            self.runs = s.runs;
+            self.ignition.jump(0.85);
+            self.ignition.animate(0.0);
+        }
+        if s.dot {
+            self.unread.jump(1.0);
+        } else if s.pending {
+            self.unread.jump(0.0);
+        } else {
+            self.unread.animate(0.0);
+        }
+        self.glow
+            .animate(if t.active && t.attention { 0.7 } else { 1.0 });
+        if let Some(h) = s.hue {
+            self.hue = h;
+        }
+    }
+    pub fn moving(&self) -> bool {
+        self.pulse.live() || self.ignition.moving() || self.unread.moving() || self.glow.moving()
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -84,6 +181,8 @@ pub struct Side {
     pub targets_right: Vec<&'static str>,
     /// The mode to return to when focus leaves a pane.
     pub back: Mode,
+    /// Recents rows' animations, by thread ID.
+    pub motion: HashMap<String, Motion>,
 }
 impl Default for Side {
     fn default() -> Self {
@@ -96,6 +195,7 @@ impl Default for Side {
             section: 0,
             targets_right: vec![],
             back: Mode::Draft,
+            motion: HashMap::new(),
         }
     }
 }
@@ -165,12 +265,22 @@ impl Side {
     pub fn selected(&self) -> Option<&Target> {
         self.targets.get(self.cursor)
     }
+    /// A Recents row is still pulsing, glowing or fading.
+    pub fn moving(&self) -> bool {
+        self.motion.values().any(Motion::moving)
+    }
 }
+/// opencode's braille spinner, on one clock for the rows without their own.
 fn spinner() -> &'static str {
-    const FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let t = START.get_or_init(Instant::now).elapsed().as_millis() / 150;
-    FRAMES[t as usize % 4]
+    anim::spinner(*START.get_or_init(Instant::now))
+}
+/// `c` toward `to` by `by`; `c` itself when either value is unknown.
+fn lift(c: ratatui::style::Color, to: Option<anim::Rgb>, by: f64) -> ratatui::style::Color {
+    match (anim::rgb(c), to) {
+        (Some(v), Some(t)) if by > 0.0 => anim::color(anim::tint(v, t, by), c),
+        _ => c,
+    }
 }
 fn glyph(g: Glyph, active: bool) -> (&'static str, usize) {
     match g {
@@ -222,9 +332,9 @@ fn tree(rows: &[ThreadRow]) -> Vec<(&ThreadRow, String)> {
     }
     out
 }
-fn paint(f: &mut Frame, area: Rect, p: &theme::Palette, focused: bool) {
+fn paint(f: &mut Frame, area: Rect, p: &theme::Palette, focused: bool, bg: usize) {
     f.render_widget(Clear, area);
-    f.render_widget(Block::default().style(Style::default().bg(p[0])), area);
+    f.render_widget(Block::default().style(Style::default().bg(p[bg])), area);
     let edge = if area.x == 0 {
         area.x + area.width - 1
     } else {
@@ -266,10 +376,24 @@ pub fn draw_left(
     p: &theme::Palette,
 ) {
     let focused = side.focus == Pane::Left;
-    paint(f, area, p, focused);
+    // Raised, as opencode's session tab rail, so its pulses blend over a known color.
+    paint(f, area, p, focused, 1);
+    let pane = area;
     let area = inner(area);
     let w = usize::from(area.width);
+    // Rows, cursor and pulses span the pane but for its edge line.
+    let full = usize::from(pane.width.saturating_sub(1));
     let style = |i: usize| Style::default().fg(p[i]);
+    let now = Instant::now();
+    side.motion
+        .retain(|id, _| threads.iter().any(|t| &t.id == id));
+    for t in threads {
+        side.motion
+            .entry(t.id.clone())
+            .or_insert_with(|| Motion::new(t))
+            .update(t, now);
+    }
+    let text = anim::text(p);
     let mut lines: Vec<(Line<'static>, Option<Target>)> = vec![];
     lines.push((
         Line::from(vec![
@@ -361,7 +485,42 @@ pub fn draw_left(
             ));
         }
         for (t, branch) in order.iter().filter(|(t, _)| &t.project == project) {
-            let (mark, color) = glyph(t.glyph, t.active);
+            let (mut mark, color) = glyph(t.glyph, t.active);
+            let mut color = p[color];
+            if let Some(m) = side.motion.get(&t.id) {
+                // The marker, as opencode's tab indicator: the spinner while
+                // it works, brightened as the sweep passes under it; the dot
+                // of unread work, easing out once read; a flash at each change.
+                let cell = 1 + branch.chars().count();
+                let ignition = m.ignition.value();
+                let dot = m.unread.value();
+                if t.busy && !t.attention {
+                    mark = t.started.map_or_else(spinner, anim::spinner);
+                    let level = m.pulse.level_at(cell, full);
+                    color = lift(p[t.lane.color()], text, ignition.max(0.35 * level));
+                } else if dot > 0.0 && !t.attention {
+                    mark = "•";
+                    color = p[if t.unread == Some(true) {
+                        8
+                    } else {
+                        theme::PRIMARY
+                    }];
+                    if t.unread.is_none() {
+                        // Brighten through the first fifth, then dissolve into the row.
+                        let flash = (1.0 - (dot - 0.8).abs() / 0.2).max(0.0);
+                        let hue = p[m.hue];
+                        color = match (anim::rgb(hue), anim::rgb(p[1])) {
+                            (Some(h), Some(bg)) => {
+                                let lit = text.map_or(h, |t| anim::tint(h, t, flash * 0.3));
+                                anim::color(anim::tint(bg, lit, (dot / 0.8).min(1.0)), hue)
+                            }
+                            _ => hue,
+                        };
+                    }
+                } else {
+                    color = lift(color, text, ignition);
+                }
+            }
             let right = match (t.glyph, t.elapsed) {
                 (Glyph::Running, Some(d)) => ui::clock(d),
                 (Glyph::Queued, _) => "queued".into(),
@@ -376,7 +535,7 @@ pub fn draw_left(
             let title_w = w.saturating_sub(left_w + 1);
             let mut spans = vec![
                 Span::styled(branch.clone(), style(3)),
-                Span::styled(format!("{mark} "), style(color)),
+                Span::styled(format!("{mark} "), Style::default().fg(color)),
                 Span::styled(
                     format!("#{} ", t.label),
                     style(if t.active { theme::PRIMARY } else { 4 }).bold(),
@@ -418,8 +577,41 @@ pub fn draw_left(
     for (i, (line, target)) in lines.into_iter().skip(skip).take(room).enumerate() {
         let r = Rect::new(area.x, area.y + i as u16, area.width, 1);
         let on = focused && target.is_some() && side.targets.get(side.cursor) == target.as_ref();
+        let row = Rect::new(pane.x, r.y, full as u16, 1);
         if on {
-            f.render_widget(Block::default().style(Style::default().bg(p[2])), r);
+            f.render_widget(Block::default().style(Style::default().bg(p[2])), row);
+        }
+        // A working thread's pulse, as opencode's tab: sweeps while it runs,
+        // a flash when it starts or stops, then a glow until you look.
+        let motion = match &target {
+            Some(Target::Thread(n)) => threads
+                .iter()
+                .find(|t| t.number == *n)
+                .and_then(|t| side.motion.get(&t.id)),
+            _ => None,
+        };
+        let base = p[if on { 2 } else { 1 }];
+        if let (Some(m), Some(bg), Some(text)) = (motion, anim::rgb(base), text) {
+            let glow = anim::tint(
+                bg,
+                anim::rgb(p[m.hue]).unwrap_or(text),
+                0.45 * m.glow.value(),
+            );
+            let tints = anim::Tints {
+                background: bg,
+                running: anim::tint(bg, text, 0.25),
+                glow,
+                flash: anim::tint(bg, text, 0.7),
+                completion: glow,
+            };
+            if let Some(cells) = m.pulse.row(full, &tints, anim::GLOW_TAIL, Some(8.0)) {
+                let buf = f.buffer_mut();
+                for (x, c) in cells.into_iter().enumerate() {
+                    if let Some(cell) = buf.cell_mut((row.x + x as u16, row.y)) {
+                        cell.set_bg(anim::color(c, base));
+                    }
+                }
+            }
         }
         f.render_widget(line, r);
     }
@@ -445,7 +637,7 @@ pub struct Info<'a> {
 }
 pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme::Palette) {
     let focused = side.focus == Pane::Right;
-    paint(f, area, p, focused);
+    paint(f, area, p, focused, 0);
     let area = inner(area);
     let w = usize::from(area.width);
     let style = |c: usize| Style::default().fg(p[c]);

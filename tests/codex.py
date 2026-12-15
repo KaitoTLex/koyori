@@ -44,8 +44,11 @@ def main():
         log('sessions','loggedout');read(eof=True);raise AssertionError('used while signed out')
     send(id=1,result=dict(account=dict(type='chatgpt',email='me@example.com',planType='plus',workspaceName=None),userId='u1',requiresOpenaiAuth=True))
     q=read();how=q['method']
-    # koyori's own MCP server (the delegate tool) rides along in the thread config.
-    k=q['params'].pop('config')['mcp_servers']['koyori']
+    # koyori's own MCP server (the delegate tool) rides along in the thread config,
+    # with the feature that lets Codex ask questions outside its Plan mode.
+    config=q['params'].pop('config')
+    assert config['features.default_mode_request_user_input'] is True,config
+    k=config['mcp_servers']['koyori']
     assert k['args']==['mcp'] and sorted(k['env'])==['KOYORI_MCP_SOCKET','KOYORI_MCP_THREAD','KOYORI_MCP_TOKEN'] and k['default_tools_approval_mode']=='approve',k
     policy=dict(cwd=cwd,approvalPolicy='on-request',approvalsReviewer='user',sandbox='read-only')
     if how=='thread/start':assert q['id']==2 and q['params']==policy,q
@@ -126,8 +129,9 @@ def main():
         while not Path('resolve').exists():time.sleep(.01)
         note('serverRequest/resolved',requestId=8);done()
     elif text=='unexpected':
+        # Questions koyori can't show (none here) are refused; tests/questions.py answers real ones.
         send(id=99,method='item/tool/requestUserInput',params=dict(threadId='thr-1',turnId=turn,itemId='u1',questions=[],isBlocking=True,autoResolutionMs=None))
-        r=read();assert r['id']==99 and 'result' not in r and r['error']['code']==-32601,r
+        r=read();assert r['id']==99 and 'result' not in r and r['error']['code']==-32602,r
         log('rejected',r['error']['code'])
         send(id=100,method='mcpServer/elicitation/request',params=dict(threadId='thr-1',turnId=turn,serverName='x',environmentId=None,mode='url',_meta=None,message='m',url='https://example.com',elicitationId='e'))
         r=read();assert r['id']==100 and 'result' not in r and r['error']['code']==-32601,r
@@ -258,9 +262,9 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         print('PASS file change accept and decline, command accept, never accept-for-session')
         keys(b'stale\r');wait(approvals=1,running=True)
         (home/'resolve').touch();wait(turns=6,last='completed',approvals=0,running=False)
-        keys(b'unexpected\r');wait(turns=7,last='completed');assert fake('rejected')==['-32601','-32601'],fake('rejected')
+        keys(b'unexpected\r');wait(turns=7,last='completed');assert fake('rejected')==['-32602','-32601'],fake('rejected')
         answer=turns()[-1][1];assert 'still here' in answer and 'SUBAGENT' not in answer,answer
-        print('PASS request resolved by Codex leaves the queue; unoffered requests get -32601, other threads ignored')
+        print('PASS request resolved by Codex leaves the queue; unoffered requests get -32601, unshowable questions -32602, other threads ignored')
         keys(b'hang\r');wait(turns=8,running=True)
         end=time.monotonic()+5
         while not (home/'pid').exists() and time.monotonic()<end: time.sleep(.01)

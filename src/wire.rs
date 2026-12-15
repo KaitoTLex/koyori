@@ -19,11 +19,17 @@ pub struct Request {
     /// ACP only: the JSON-RPC id to answer and the offered (optionId, kind) pairs.
     rpc: Option<V>,
     options: Vec<(String, String)>,
+    /// Questions for the user rather than a permission: answered on the
+    /// question card, never allowed or skipped.
+    pub sheet: Option<question::Sheet>,
 }
 
 impl Request {
     /// One line for the banner: tool name and its main target, ASCII only.
     pub fn summary(&self) -> String {
+        if let Some(s) = &self.sheet {
+            return format!("Question · {}", s.headline());
+        }
         let target = [
             "command",
             "file_path",
@@ -319,7 +325,9 @@ impl Run {
     pub fn refresh(&mut self, db: &Store) -> Result<()> {
         let blocked = self.plan || (self.monitor.rules.plan_first && !db.granted()?);
         for req in &mut self.requests {
-            req.allow = if req.rpc.is_some() {
+            req.allow = if req.sheet.is_some() {
+                false
+            } else if req.rpc.is_some() {
                 acp::allowed(req, blocked)
             } else {
                 match req.name.as_str() {
@@ -450,6 +458,9 @@ impl Run {
             target == r.id && (!allow || r.allow),
             "stale or restricted request"
         );
+        if r.sheet.is_some() {
+            return self.settle(false);
+        }
         if self.acp.is_some() {
             return self.answer_acp(allow);
         }
@@ -468,12 +479,56 @@ impl Run {
         self.requests.pop_front();
         Ok(())
     }
+    /// Send the answers on the front question card; the line to record.
+    pub fn reply(&mut self, target: &str) -> Result<String> {
+        let r = self.requests.front().context("no request")?;
+        let sheet = r
+            .sheet
+            .as_ref()
+            .filter(|_| r.id == target)
+            .context("stale request")?;
+        ensure!(sheet.missing().is_none(), "Answer every question first");
+        let line = sheet.record();
+        self.settle(true)?;
+        Ok(line)
+    }
+    /// Answer the front question card: the answers, or that the user declined.
+    fn settle(&mut self, send: bool) -> Result<()> {
+        let r = self.requests.front().context("no request")?;
+        let sheet = r.sheet.as_ref().context("not a question")?;
+        let message = if self.codex.is_some() {
+            // An empty map is what Codex makes of a refusal too.
+            let result = if send {
+                sheet.codex_answers()
+            } else {
+                json!({"answers":{}})
+            };
+            json!({"id":r.rpc,"result":result})
+        } else {
+            ensure!(self.acp.is_none(), "not a question");
+            let response = if send {
+                let mut input = r.input.clone();
+                input["answers"] = sheet.claude_answers();
+                json!({"behavior":"allow","updatedInput":input})
+            } else {
+                json!({"behavior":"deny","message":"The user declined to answer."})
+            };
+            json!({"type":"control_response","response":{"subtype":"success","request_id":r.id,"response":response}})
+        };
+        self.io.send(message)?;
+        self.requests.pop_front();
+        Ok(())
+    }
     pub fn poll(&mut self, db: &mut Store) -> Result<bool> {
         let done = self.poll_any(db)?;
-        // Plan lane: anything that would change files or run commands is declined.
+        // Plan lane: anything that would change files or run commands is
+        // declined; questions wait for the user.
         while self.plan
             && !done
-            && let Some(r) = self.requests.front().filter(|r| !r.allow)
+            && let Some(r) = self
+                .requests
+                .front()
+                .filter(|r| !r.allow && r.sheet.is_none())
         {
             let (id, what) = (r.id.clone(), r.summary());
             self.answer(&id, false)?;
@@ -605,6 +660,29 @@ impl Run {
                             && self.seen.insert(rid.into()),
                         "oversize or duplicate approval"
                     );
+                    // Asked even when prompts are skipped; a malformed one stays an approval.
+                    let sheet = (name == "AskUserQuestion")
+                        .then(|| question::Sheet::from_claude(&q["input"]))
+                        .flatten();
+                    if let Some(sheet) = sheet {
+                        self.emit(
+                            db,
+                            "approval",
+                            &format!("\nQuestion {rid} · {} · :review\n", sheet.headline()),
+                        )?;
+                        self.requests.push_back(Request {
+                            name: name.into(),
+                            tool_id: None,
+                            id: rid.into(),
+                            detail,
+                            allow: false,
+                            input: q["input"].clone(),
+                            rpc: None,
+                            options: vec![],
+                            sheet: Some(sheet),
+                        });
+                        continue;
+                    }
                     self.emit(
                         db,
                         "approval",
@@ -623,6 +701,7 @@ impl Run {
                         input: q["input"].clone(),
                         rpc: None,
                         options: vec![],
+                        sheet: None,
                     });
                     self.refresh(db)?;
                 }

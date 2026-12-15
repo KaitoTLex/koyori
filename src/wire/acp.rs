@@ -705,6 +705,7 @@ impl Run {
                         input,
                         rpc: Some(rpc),
                         options,
+                        sheet: None,
                     });
                     self.refresh(db)?;
                 }

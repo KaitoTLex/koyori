@@ -11,9 +11,11 @@ Type a prompt and press Enter; Ctrl-J or Alt-Enter adds a newline (Shift-Enter t
 .PP
 Inside a Neovim terminal ($NVIM) or Vim's :terminal ($VIM_TERMINAL) the prompt uses Vim editing unless vim = false: Esc goes to Normal on the prompt and again to reading mode, Insert keeps Vim's Insert keys (the Ctrl-X leader, readline moves, Ctrl-T and Ctrl-P are off there), Space leads from Normal, Ctrl-C leaves Insert and never clears or quits, and :q quits.
 .PP
-The transcript sets the agent's reasoning (a dotted plum bar, a pink diamond, lavender italics), its tool calls (purple tool, light pink target, pink, green or red status) and its answer (the terminal's own color) apart in Koyori's colors.
+The transcript sets the agent's reasoning (a block under a Thinking header whose braille spinner turns while the agent thinks, then Thought and how long it took, its text muted behind a bar, as in opencode), its tool calls (purple tool, light pink target, pink, green or red status) and its answer (the terminal's own color) apart. While an agent works, opencode's knight-rider scanner runs at the bottom; in the left pane a working thread's row pulses and a thread that finished out of view glows until opened, as opencode's tabs do.
 .PP
 Tab and Shift-Tab cycle the lanes. Build sends the prompt to the agent. Plan sends it behind a plan note and declines every request to edit files or run commands. Docs shows the Docs pages and sends the prompt to the Docs companion. /build, /plan and /docs switch directly.
+.PP
+When Claude Code (its AskUserQuestion tool) or Codex (request_user_input) asks a question mid-turn, the turn waits and a banner above the prompt shows it. Ctrl-X r opens the question card: the arrows with Enter, Space or a choice's number pick an answer, Other takes one typed in, left and right change question, X declines, Esc closes the card and keeps the answers, and y sends them after a list of every answer. Questions are asked in the Plan lane and when permission prompts are skipped too; they are not permissions.
 .PP
 Ctrl-T steps the thread's effort through the CLI's default, low, medium, high, xhigh and max (Ctrl-Alt-T back); /effort picks from a list. Claude Code gets \-\-effort; Codex gets the nearest level its model offers; Antigravity the nearest value of its thought_level option. New threads keep the effort of the thread they start from; an agent's effort setting applies to threads that start on it.
 .PP

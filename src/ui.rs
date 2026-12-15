@@ -158,25 +158,19 @@ pub fn hint(text: &str, p: &theme::Palette, bg: Option<ratatui::style::Color>) -
     }
     Line::from(spans)
 }
-/// A bouncing block, like opencode's, while an agent works.
+/// opencode's knight-rider scanner, in `color`, as it runs under the prompt
+/// while an agent works: its trail and dots fade over the background.
 pub fn scanner(since: Instant, p: &theme::Palette, color: usize) -> Vec<Span<'static>> {
-    const N: i64 = 8;
-    let frame = (since.elapsed().as_millis() / 90) as i64 % (2 * (N - 1));
-    let (head, forward) = if frame < N {
-        (frame, true)
-    } else {
-        (2 * (N - 1) - frame, false)
-    };
-    (0..N)
-        .map(|i| {
-            let behind = if forward { head - i } else { i - head };
-            let (glyph, style) = match behind {
-                0 => ("■", Style::default().fg(p[color]).bold()),
-                1 => ("■", Style::default().fg(p[color])),
-                2 => ("▪", Style::default().fg(p[color])),
-                _ => ("⬝", Style::default().fg(p[3])),
+    let blends = anim::rgb(p[color]).is_some() && anim::canvas(p).is_some();
+    anim::scanner(since)
+        .into_iter()
+        .map(|(lit, bright, alpha)| {
+            let fg = match (blends, lit) {
+                (true, _) => anim::translucent(p, p[color], bright, alpha),
+                (false, true) => p[color],
+                (false, false) => p[3],
             };
-            Span::styled(glyph, style)
+            Span::styled(if lit { "■" } else { "⬝" }, Style::default().fg(fg))
         })
         .collect()
 }
@@ -392,6 +386,10 @@ pub fn draw_in(
         );
         return;
     }
+    if a.mode == Mode::Question {
+        ask_card(f, a, Rect::new(x, area.y, width, h), &colors);
+        return;
+    }
 
     // The conversation: transcript, one prompt box, one footer row.
     let vimish = a.vim_profile();
@@ -581,12 +579,15 @@ pub fn draw_in(
         }
     }
 
-    // Banner right above the prompt: a pending approval is the one thing to see.
+    // Banner right above the prompt: a pending approval or question is the one thing to see.
     if let Some(r) = a
         .front()
         .filter(|_| matches!(a.mode, Mode::Normal | Mode::Draft))
     {
-        let text = format!("Approval needed · {} · ", r.summary());
+        let text = match &r.sheet {
+            Some(s) => format!("{} asks · {} · ", a.route.label(), s.headline()),
+            None => format!("Approval needed · {} · ", r.summary()),
+        };
         let keys = format!("{leader} r");
         f.render_widget(
             Line::from(vec![
@@ -713,9 +714,8 @@ pub fn draw_in(
             _ => (),
         }
         if live {
-            if !left.is_empty() {
-                left.push(Span::raw("  "));
-            }
+            // One cell in, as opencode sets it.
+            left.push(Span::raw(if left.is_empty() { " " } else { "  " }));
             left.extend(scanner(
                 a.started.unwrap_or_else(Instant::now),
                 &colors,
@@ -1061,6 +1061,188 @@ fn confirm(f: &mut Frame, a: &App, area: Rect, live: bool, p: &theme::Palette) {
         hint(keys, p, Some(p[1])),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
     );
+}
+/// `text` wrapped after `lead`, continuation rows indented to match it.
+fn led(lines: &mut Vec<Line<'static>>, lead: Vec<Span<'static>>, text: &str, s: Style, width: u16) {
+    let indent = span_width(&lead);
+    for (i, row) in wrap(text, width.saturating_sub(indent as u16))
+        .into_iter()
+        .enumerate()
+    {
+        let mut spans = if i == 0 {
+            lead.clone()
+        } else {
+            vec![Span::raw(" ".repeat(indent))]
+        };
+        spans.push(Span::styled(row, s));
+        lines.push(Line::from(spans));
+    }
+}
+fn ask_card(f: &mut Frame, a: &mut App, area: Rect, p: &theme::Palette) {
+    let Some(s) = a.front().and_then(|r| r.sheet.as_ref()) else {
+        return;
+    };
+    question_card(f, s, &a.card, a.route.label(), &a.notice, area, p);
+    a.card.visible = true;
+}
+/// The question card: one question at a time with its choices and a typed
+/// answer, then the answers to confirm.
+pub fn question_card(
+    f: &mut Frame,
+    s: &question::Sheet,
+    card: &review::Card,
+    harness: &str,
+    notice: &str,
+    area: Rect,
+    p: &theme::Palette,
+) {
+    let style = |i: usize| Style::default().fg(p[i]);
+    let (w, h) = (area.width, area.height);
+    let rect = |y: u16| Rect::new(area.x, area.y + y, w, 1);
+    let (typing, confirm) = (card.typing, card.confirm);
+    let mut lines: Vec<Line<'static>> = vec![];
+    // The focused row, and where the caret goes while typing.
+    let mut focus = 0;
+    let mut caret = None;
+    let (title, header, keys, nav) = match confirm {
+        Some(true) => {
+            for i in 0..s.list.len() {
+                led(&mut lines, vec![], &s.name(i), style(4), w);
+                led(&mut lines, vec![Span::raw("  ")], &s.shown(i), style(5), w);
+            }
+            (
+                "Send these answers?".to_owned(),
+                String::new(),
+                "y send  n back",
+                "",
+            )
+        }
+        Some(false) => {
+            let text = format!("{harness} is told you declined and goes on without answers.");
+            led(&mut lines, vec![], &text, style(5), w);
+            (
+                "Decline to answer?".to_owned(),
+                String::new(),
+                "y decline  n back",
+                "",
+            )
+        }
+        None => {
+            let q = s.question();
+            led(&mut lines, vec![], &q.text, style(5).bold(), w);
+            lines.push(Line::default());
+            for row in 0..s.rows() {
+                let on = row == s.row;
+                if on {
+                    focus = lines.len();
+                }
+                let picked = s.picked(s.at, row);
+                let mark = match (q.multi, picked) {
+                    (true, true) => "■ ",
+                    (true, false) => "□ ",
+                    (false, true) => "● ",
+                    (false, false) => "○ ",
+                };
+                let mut lead = vec![
+                    Span::styled(if on { "› " } else { "  " }, style(theme::PRIMARY).bold()),
+                    Span::styled(mark, style(if picked { theme::PRIMARY } else { 4 })),
+                ];
+                let named = if on {
+                    style(theme::PRIMARY).bold()
+                } else {
+                    style(5)
+                };
+                if let Some(c) = q.choices.get(row) {
+                    lead.push(Span::styled(format!("{}. ", row + 1), style(theme::KEY)));
+                    let indent = span_width(&lead);
+                    led(&mut lines, lead, &c.shown, named, w);
+                    if !c.about.is_empty() {
+                        led(
+                            &mut lines,
+                            vec![Span::raw(" ".repeat(indent))],
+                            &c.about,
+                            style(4),
+                            w,
+                        );
+                    }
+                    continue;
+                }
+                // The typed answer, its end in view.
+                lead.push(Span::styled("Other: ", named));
+                let typed = s.typed(s.at);
+                let shown = if q.secret {
+                    "•".repeat(typed.chars().count())
+                } else {
+                    typed.to_owned()
+                };
+                if shown.is_empty() && !(typing && on) {
+                    lead.push(Span::styled("type your own answer", style(3)));
+                } else {
+                    let room = usize::from(w).saturating_sub(span_width(&lead) + 1);
+                    let n = shown.chars().count();
+                    let tail: String = shown.chars().skip(n.saturating_sub(room)).collect();
+                    if typing && on {
+                        caret = Some((lines.len(), span_width(&lead) + tail.width()));
+                    }
+                    lead.push(Span::styled(tail, style(5)));
+                }
+                lines.push(Line::from(lead));
+            }
+            // The keys for this row first, moving about below, so narrow screens keep both.
+            let (keys, nav) = if typing {
+                (
+                    "enter keep  ctrl+u clear",
+                    "esc stop typing  tab next question",
+                )
+            } else if s.on_other() {
+                ("enter type  X decline", "↑↓ choose  ←→ question  esc back")
+            } else if q.multi {
+                (
+                    "space toggle  enter next  X decline",
+                    "↑↓ choose  ←→ question  esc back",
+                )
+            } else {
+                (
+                    "enter pick  1-9 pick  X decline",
+                    "↑↓ choose  ←→ question  esc back",
+                )
+            };
+            (
+                format!("{harness} asks · {}/{}", s.at + 1, s.list.len()),
+                q.header.clone(),
+                keys,
+                nav,
+            )
+        }
+    };
+    let answered = (0..s.list.len()).filter(|i| s.answered(*i)).count();
+    let status = if notice.is_empty() {
+        format!("{answered} of {} answered", s.list.len())
+    } else {
+        notice.to_owned()
+    };
+    let room = usize::from(h.saturating_sub(7));
+    let start = (focus + 3)
+        .saturating_sub(room)
+        .min(lines.len().saturating_sub(room));
+    split(
+        f,
+        rect(2),
+        vec![Span::styled(title, style(theme::PRIMARY).bold())],
+        vec![Span::styled(header, style(theme::SECONDARY).bold())],
+    );
+    for (i, line) in lines.into_iter().skip(start).take(room).enumerate() {
+        f.render_widget(line, rect(4 + i as u16));
+    }
+    if let Some((line, col)) = caret.filter(|(l, _)| (start..start + room).contains(l)) {
+        f.set_cursor_position((area.x + col as u16, area.y + 4 + (line - start) as u16));
+    }
+    f.render_widget(
+        Line::styled(fit(&status, usize::from(w)), style(4)),
+        rect(h - 3),
+    );
+    f.render_widget(hint(keys, p, None), rect(h - 2));
+    f.render_widget(hint(nav, p, None), rect(h - 1));
 }
 fn draw_menu(f: &mut Frame, m: &menu::Menu, area: Rect, p: &theme::Palette) {
     let style = |i: usize| Style::default().fg(p[i]).bg(p[1]);

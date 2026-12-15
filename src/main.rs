@@ -1,4 +1,5 @@
 mod agents;
+mod anim;
 mod art;
 mod bridge;
 mod catalog;
@@ -13,6 +14,7 @@ mod input;
 mod loader;
 mod mcp;
 mod provider;
+mod question;
 mod review;
 mod roster;
 mod side;
@@ -668,6 +670,7 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
     let mut cfg = config::Config::default();
     let mut reload = Instant::now();
     let mut tick = reload;
+    let mut frame = reload;
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
@@ -725,6 +728,11 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
             dirty |= start.elapsed() < Duration::from_millis(1000)
         }
         dirty |= deck.advance(&mut app, &mut db, now >= tick, &cfg)?;
+        // opencode's animations step every 40 ms at the fastest (the scanner).
+        if now >= frame {
+            frame = now + Duration::from_millis(40);
+            dirty |= deck.animating(&db);
+        }
         // Sessions in the background keep working; only what they report redraws.
         for o in &mut others {
             let before = o.deck.summary(&o.app, &o.db, o.unread);
@@ -933,6 +941,9 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
                         app.close_confirm();
                     } else if matches!(app.mode, Mode::Fork | Mode::Review | Mode::Decision(_)) {
                         app.mode = app.previous
+                    } else if app.mode == Mode::Question {
+                        // The answers stay; a confirmation is asked again.
+                        app.card.confirm = None
                     }
                 }
                 _ => (),

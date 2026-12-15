@@ -120,6 +120,7 @@ fn answer(t: &engine::Turn) -> String {
             ]
             .iter()
             .any(|p| line.starts_with(p))
+            || question::line(line).is_some()
             || line.ends_with(" out") && line.contains(" in / ");
         if !marker {
             out.push_str(line);
@@ -1155,6 +1156,10 @@ impl Deck {
         };
         (running, approvals, attention)
     }
+    /// Something on screen moves: a turn runs, or a Recents row still eases.
+    pub fn animating(&self, db: &Store) -> bool {
+        db.live() || self.parked.iter().any(|p| p.db.live()) || self.side.moving()
+    }
     pub fn target(&mut self, thread: &str) -> Option<(&App, &mut Store)> {
         self.parked
             .iter_mut()
@@ -1171,7 +1176,12 @@ impl Deck {
         {
             if let Some(run) = &app.run {
                 for req in &run.requests {
-                    rows.push(json!({"kind":"Approval","id":req.id,"thread":d.thread,"tab":tab,"turn":d.history().last().map(|t|&t.id),"review":"local only","allowed":[]}));
+                    let kind = if req.sheet.is_some() {
+                        "Question"
+                    } else {
+                        "Approval"
+                    };
+                    rows.push(json!({"kind":kind,"id":req.id,"thread":d.thread,"tab":tab,"turn":d.history().last().map(|t|&t.id),"review":"local only","allowed":[]}));
                 }
             }
         }
@@ -1211,6 +1221,7 @@ impl Deck {
                     }
                 };
                 side::ThreadRow {
+                    id: d.thread.clone(),
                     number,
                     label: String::new(),
                     parent: a.parent,
@@ -1232,6 +1243,11 @@ impl Deck {
                         .as_ref()
                         .map(|r| r.natives.iter().map(|n| (n.1.clone(), n.2)).collect())
                         .unwrap_or_default(),
+                    busy: d.live(),
+                    attention: a.approvals() > 0,
+                    unread: (a.unread && number != self.active && !d.live())
+                        .then(|| d.history().last().is_some_and(|t| t.state == "failed")),
+                    started: a.started,
                 }
             })
             .collect();
@@ -1356,6 +1372,7 @@ impl Deck {
                 | Mode::Agents
                 | Mode::Review
                 | Mode::Decision(_)
+                | Mode::Question
         ) || (app.mode == Mode::Confirm && app.previous != Mode::Terminal);
         let (left, mut area, right) = if beside && full.width >= 32 && full.height >= 12 {
             self.side.layout(full, self.split.is_some())
@@ -1415,6 +1432,10 @@ impl Deck {
             }
         }
         ui::draw_in(f, app, c, &self.session, db.history(), area);
+        // Recents rows animate only while drawn; out of sight they start over.
+        if left.is_none() {
+            self.side.motion.clear();
+        }
         if left.is_none() && right.is_none() {
             return;
         }

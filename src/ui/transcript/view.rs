@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 // Store::reduce only appends turns and answer bytes. Restart at the last
 // unfinished logical line, including the fence state on entry to that line.
 #[derive(Default)]
@@ -17,6 +17,18 @@ pub struct View {
     /// Tool row by tool ID, for status updates.
     tools: HashMap<String, usize>,
     info: Info,
+    /// The open reasoning block (its header row and number in the turn), the
+    /// blocks so far, and both as they were where the last line began.
+    thinking: Option<(usize, usize)>,
+    blocks: usize,
+    at_tail: (Option<(usize, usize)>, usize),
+    /// The live header's row and when its block began, for its spinner.
+    spin: Option<(usize, Instant)>,
+    /// When reasoning blocks seen as they began started and ended, by turn
+    /// and block, and the turn followed from before its reasoning. Kept
+    /// across redraws from scratch.
+    clock: HashMap<(String, usize), (Instant, Option<Instant>)>,
+    seen: String,
 }
 /// What the answer's marker lines say about the turn.
 #[derive(Default, Clone)]
@@ -36,6 +48,9 @@ enum Marker<'a> {
     /// A line of the agent's reasoning.
     Thought(&'a str),
     Approval(&'a str),
+    /// An agent's question, and the user's answers to one.
+    Question(&'a str),
+    Answered(&'a str),
     Outcome(&'a str, bool),
     Usage(&'a str),
     Error(&'a str),
@@ -85,6 +100,13 @@ fn marker(line: &str) -> Option<Marker<'_>> {
             rest.split_once(" · ").map_or(rest, |(_, r)| r),
         ));
     }
+    if let Some((answered, what)) = question::line(line) {
+        return Some(if answered {
+            Marker::Answered(what)
+        } else {
+            Marker::Question(what)
+        });
+    }
     for (prefix, ok) in [
         ("Allowed once ", true),
         ("Declined in plan mode · ", false),
@@ -118,14 +140,51 @@ const INDENT: usize = 3;
 fn tool(line: &Line) -> bool {
     line.spans.len() >= 3 && matches!(line.spans[1].content.as_ref(), "⋯ " | "✓ " | "✗ ")
 }
-/// A reasoning row: indent, dotted bar, mark, text.
-fn thought(line: &Line) -> bool {
-    line.spans.len() >= 3 && line.spans[1].content == "┊ "
-}
 fn blank(line: &Line) -> bool {
     line.spans.iter().all(|s| s.content.trim().is_empty())
 }
 impl View {
+    /// A reasoning block's header, as opencode's: its spinner and "Thinking"
+    /// while the agent thinks, then "Thought" and how long it took, when
+    /// koyori saw it begin.
+    fn header(&self, block: usize, open: bool, p: &theme::Palette) -> Line<'static> {
+        // The warning color at 60%, as opencode shows a block in full.
+        let color = Style::default().fg(anim::translucent(p, p[10], 1.0, 0.6));
+        let mut spans = vec![
+            Span::raw(" ".repeat(INDENT)),
+            Span::styled("┃ ", Style::default().fg(p[1])),
+        ];
+        if open {
+            spans.push(Span::styled(anim::SPINNER[0], color));
+            spans.push(Span::styled(" Thinking", color));
+        } else {
+            let took = self
+                .clock
+                .get(&(self.id.clone(), block))
+                .and_then(|(start, end)| end.map(|e| e.duration_since(*start)));
+            spans.push(Span::styled(
+                took.map_or_else(
+                    || "Thought".to_owned(),
+                    |d| format!("Thought · {}", anim::duration(d.as_millis())),
+                ),
+                color,
+            ));
+        }
+        Line::from(spans)
+    }
+    /// The open reasoning block is over: its header says so.
+    fn close(&mut self, p: &theme::Palette) {
+        let Some((header, block)) = self.thinking.take() else {
+            return;
+        };
+        if let Some(c) = self.clock.get_mut(&(self.id.clone(), block)) {
+            c.1.get_or_insert_with(Instant::now);
+        }
+        let line = self.header(block, false, p);
+        if let Some(row) = self.rows.lines.get_mut(header) {
+            *row = line;
+        }
+    }
     fn footer(&self, t: &engine::Turn, p: &theme::Palette) -> Line<'static> {
         let role = |i: usize| Style::default().fg(p[i]);
         let lane = if self.info.plan {
@@ -205,14 +264,35 @@ impl View {
             }
         }
     }
-    fn answer_line(&mut self, raw: &str, width: usize, p: &theme::Palette, fence: &mut Fence) {
+    fn answer_line(
+        &mut self,
+        raw: &str,
+        width: usize,
+        p: &theme::Palette,
+        fence: &mut Fence,
+        live: bool,
+    ) {
         let role = |i: usize| Style::default().fg(p[i]);
         let pad = Span::raw(" ".repeat(INDENT));
         if fence.len > 0 {
             self.rows.message(raw, width - INDENT, INDENT, p, fence);
             return;
         }
-        match marker(raw) {
+        let m = marker(raw);
+        // Whatever the agent shows next ends its reasoning, a blank row apart.
+        if self.thinking.is_some()
+            && !raw.trim().is_empty()
+            && !matches!(
+                m,
+                Some(Marker::Thought(_) | Marker::Route(..) | Marker::Usage(_) | Marker::Done(..))
+            )
+        {
+            self.close(p);
+            if !self.rows.lines.last().is_some_and(blank) {
+                self.rows.push(Line::default());
+            }
+        }
+        match m {
             Some(Marker::Route(h, model, plan, effort)) => {
                 self.info.harness = h;
                 self.info.model = model.to_owned();
@@ -244,25 +324,40 @@ impl View {
                 ]));
             }
             Some(Marker::Thought(text)) => {
-                // Reasoning: a dotted plum bar, a pink diamond opening the block,
-                // lavender italics; one block however it was recorded.
+                // Reasoning, as opencode's: a header, a blank row, then the
+                // text in muted color behind a bar; one block however it was
+                // recorded.
                 let n = self.rows.lines.len();
-                if n >= 2
-                    && n > self.block.1
-                    && blank(&self.rows.lines[n - 1])
-                    && thought(&self.rows.lines[n - 2])
-                {
-                    self.rows.lines.pop();
-                    self.rows.positions.pop();
+                match self.thinking {
+                    Some((header, _)) if n > header + 2 && blank(&self.rows.lines[n - 1]) => {
+                        self.rows.lines.pop();
+                        self.rows.positions.pop();
+                    }
+                    Some(_) => {}
+                    None => {
+                        if n > self.block.1 + 1 && !blank(&self.rows.lines[n - 1]) {
+                            self.rows.push(Line::default());
+                        }
+                        let block = self.blocks;
+                        self.blocks += 1;
+                        if live {
+                            self.clock
+                                .entry((self.id.clone(), block))
+                                .or_insert((Instant::now(), None));
+                        }
+                        let header = self.rows.lines.len();
+                        let line = self.header(block, true, p);
+                        self.rows.push(line);
+                        self.rows.push(Line::default());
+                        self.thinking = Some((header, block));
+                    }
                 }
-                let first = !self.rows.lines.last().is_some_and(thought);
-                let rows = ui::rows(&clean(text), width.saturating_sub(INDENT + 4).max(8) as u16);
-                for (i, row) in rows.into_iter().enumerate() {
+                let bar = Span::styled("┃ ", role(1));
+                for row in ui::rows(&clean(text), width.saturating_sub(INDENT + 2).max(8) as u16) {
                     self.rows.push(Line::from(vec![
                         pad.clone(),
-                        Span::styled("┊ ", role(3)),
-                        Span::styled(if first && i == 0 { "◇ " } else { "  " }, role(6)),
-                        Span::styled(row, role(4).italic()),
+                        bar.clone(),
+                        Span::styled(row, role(4)),
                     ]));
                 }
             }
@@ -281,6 +376,16 @@ impl View {
                 pad,
                 Span::styled("⚠ Approval · ", role(10).bold()),
                 Span::styled(clean(what), role(10)),
+            ])),
+            Some(Marker::Question(what)) => self.rows.push(Line::from(vec![
+                pad,
+                Span::styled("⚠ Question · ", role(10).bold()),
+                Span::styled(clean(what), role(10)),
+            ])),
+            Some(Marker::Answered(what)) => self.rows.push(Line::from(vec![
+                pad,
+                Span::styled("✓ answered ", role(11)),
+                Span::styled(clean(what), role(4)),
             ])),
             Some(Marker::Outcome(what, ok)) => self.rows.push(Line::from(vec![
                 pad,
@@ -307,13 +412,7 @@ impl View {
             None if raw.trim().is_empty()
                 && self.rows.lines.last().is_some_and(|l| blank(l))
                 && self.rows.lines.len() > self.block.1 + 1 => {}
-            None => {
-                // Text after reasoning starts a paragraph of its own.
-                if !raw.trim().is_empty() && self.rows.lines.last().is_some_and(thought) {
-                    self.rows.push(Line::default());
-                }
-                self.rows.message(raw, width - INDENT, INDENT, p, fence)
-            }
+            None => self.rows.message(raw, width - INDENT, INDENT, p, fence),
         }
     }
     fn update(&mut self, h: &[engine::Turn], w: u16, p: &theme::Palette) {
@@ -325,17 +424,23 @@ impl View {
         {
             *self = Self {
                 key,
+                clock: std::mem::take(&mut self.clock),
+                seen: std::mem::take(&mut self.seen),
                 ..Default::default()
             };
         }
         let width = usize::from(w).max(INDENT + 8);
         for (i, t) in h.iter().enumerate().skip(self.count.saturating_sub(1)) {
             let fresh = i == self.count;
+            let running = t.state == "running";
             if fresh {
                 self.count += 1;
                 self.id.clone_from(&t.id);
                 self.info = Info::default();
                 self.tools.clear();
+                self.thinking = None;
+                self.blocks = 0;
+                self.at_tail = (None, 0);
                 self.prompt(t, width, p);
                 self.rows.push(Line::default());
                 self.tail = self.rows.lines.len();
@@ -343,7 +448,11 @@ impl View {
                 self.fence = Fence::default();
             }
             if !fresh && self.bytes == t.answer.len() && self.rows.lines.len() > self.tail {
-                // Only the state may have changed: redraw the footer.
+                // Only the state may have changed: redraw the footer, and
+                // end any reasoning with the turn.
+                if !running {
+                    self.close(p);
+                }
                 let n = self.rows.lines.len();
                 self.rows.lines[n - 2] = self.footer(t, p);
                 continue;
@@ -351,17 +460,34 @@ impl View {
             self.bytes = t.answer.len();
             self.rows.lines.truncate(self.tail);
             self.rows.positions.truncate(self.tail);
+            (self.thinking, self.blocks) = self.at_tail;
+            // Time reasoning only in a turn followed from before it began.
+            let live = running && self.seen == t.id;
             let mut fence = self.fence;
             for raw in t.answer[self.offset..].split('\n') {
                 self.tail = self.rows.lines.len();
                 self.fence = fence;
-                self.answer_line(raw, width, p, &mut fence);
+                self.at_tail = (self.thinking, self.blocks);
+                self.answer_line(raw, width, p, &mut fence, live);
             }
             self.offset += t.answer[self.offset..].rfind('\n').map_or(0, |i| i + 1);
+            if !running {
+                self.close(p);
+            }
+            self.seen.clone_from(&t.id);
             let footer = self.footer(t, p);
             self.rows.push(footer);
             self.rows.push(Line::default());
         }
+        self.spin = match (h.last(), self.thinking) {
+            (Some(t), Some((row, block))) if t.state == "running" => Some((
+                row,
+                self.clock
+                    .get(&(t.id.clone(), block))
+                    .map_or_else(Instant::now, |c| c.0),
+            )),
+            _ => None,
+        };
     }
     pub fn window(
         &mut self,
@@ -392,11 +518,19 @@ impl View {
             },
         );
         *scroll = bottom - start;
-        self.rows.lines[start..]
+        let mut out: Vec<Line<'static>> = self.rows.lines[start..]
             .iter()
             .take(room)
             .cloned()
-            .collect()
+            .collect();
+        // The live header's spinner turns, a frame every 80 ms from when it began.
+        if let Some((row, since)) = self.spin
+            && let Some(line) = row.checked_sub(start).and_then(|i| out.get_mut(i))
+            && let Some(glyph) = line.spans.get_mut(2)
+        {
+            glyph.content = anim::spinner(since).into();
+        }
+        out
     }
 }
 #[cfg(test)]

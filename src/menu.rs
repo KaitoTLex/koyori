@@ -48,7 +48,7 @@ pub const COMMANDS: &[(Action, &str, &str)] = &[
     ),
     (EditPrompt, "editor", "Write the prompt in your editor"),
     (Interrupt, "interrupt", "Stop the running turn"),
-    (ReviewRequest, "review", "Review the pending approval"),
+    (ReviewRequest, "review", "Review an approval or question"),
     (Inbox, "inbox", "What needs you"),
     (Todos, "todos", "Todos and the agent's plan"),
     (Activity, "activity", "Project activity"),
