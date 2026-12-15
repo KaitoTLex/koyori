@@ -15,18 +15,26 @@ use tokio::{
 };
 const LIMIT: u64 = 1048576;
 const WAIT: Duration = Duration::from_secs(5);
-/// koyori's own executable, this instance's socket and a capability token,
-/// handed to agents as the `koyori` MCP server (see mcp.rs).
+/// koyori's own executable, the directory of its sessions' sockets and a
+/// capability token, handed to agents as the `koyori` MCP server (see mcp.rs).
 static MCP: std::sync::OnceLock<(PathBuf, PathBuf, String)> = std::sync::OnceLock::new();
 pub fn arm(socket: &Path) -> Result<()> {
     let token = format!("{}{}", engine::id(), engine::id()).replace('-', "");
     ensure!(token.len() == 64, "token");
-    let _ = MCP.set((env::current_exe()?, socket.to_path_buf(), token));
+    let base = socket.parent().context("socket directory")?.to_path_buf();
+    let _ = MCP.set((env::current_exe()?, base, token));
     Ok(())
 }
-/// The MCP server for a turn in `thread`, unless delegation is off or too deep.
-pub fn delegate(cfg: &config::Config, thread: &str, depth: usize) -> Option<wire::Mcp> {
-    let (exe, socket, token) = MCP.get().filter(|_| cfg.delegate && depth < 2)?;
+/// The MCP server for a turn in `thread` of `session`, through that session's
+/// socket, unless delegation is off or too deep.
+pub fn delegate(
+    cfg: &config::Config,
+    session: &str,
+    thread: &str,
+    depth: usize,
+) -> Option<wire::Mcp> {
+    let (exe, base, token) = MCP.get().filter(|_| cfg.delegate && depth < 2)?;
+    let socket = base.join(format!("{session}.sock"));
     Some(wire::Mcp {
         exe: exe.clone(),
         env: vec![
@@ -34,6 +42,16 @@ pub fn delegate(cfg: &config::Config, thread: &str, depth: usize) -> Option<wire
             ("KOYORI_MCP_THREAD".into(), thread.to_owned()),
             ("KOYORI_MCP_TOKEN".into(), token.clone()),
         ],
+    })
+}
+/// Another koyori holds this session (see `listen`).
+pub fn elsewhere(session: &str) -> bool {
+    MCP.get().is_some_and(|(_, base, _)| {
+        File::options()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(base.join(format!("{session}.lock")))
+            .is_ok_and(|f| f.try_lock().is_err())
     })
 }
 fn token_ok(t: Option<&str>) -> bool {
@@ -199,7 +217,7 @@ pub fn route(
     db: &mut Store,
     session: &str,
     instance: &str,
-    deck: &mut tabs::Deck<'_>,
+    deck: &mut tabs::Deck,
 ) -> Value {
     let fail = |code| error(&r.id, code);
     let args = &r.args;
@@ -432,7 +450,7 @@ pub fn route(
         if a.mode == Mode::Form {
             result["form"] = json!({"provider": a.form.spec().id, "step": a.form.step});
         }
-        result["project"] = json!(env::current_dir().ok());
+        result["project"] = json!(a.project);
         result["busy"] = json!(a.other_running + usize::from(db.live()));
         result["docs_count"] = json!(a.docs.journal.count);
         result["docs_active"] = json!(a.docs.session.is_some());
@@ -448,7 +466,7 @@ fn agent_call(
     a: &mut App,
     c: &config::Config,
     db: &mut Store,
-    deck: &mut tabs::Deck<'_>,
+    deck: &mut tabs::Deck,
 ) -> Value {
     let fail = |code| error(&r.id, code);
     let ok = |result: Value| json!({"v":1,"id":r.id,"ok":true,"result":result});

@@ -35,6 +35,7 @@ pub const COMMANDS: &[(Action, &str, &str)] = &[
         "Clear the left pane: inbox and finished threads",
     ),
     (Project, "project", "Open another project (repo)"),
+    (Sessions, "sessions", "Sessions: switch live, or start one"),
     (Sidebar, "sidebar", "Show or hide the side panes"),
     (PaneLeft, "", "Inbox and threads pane"),
     (PaneRight, "", "Session info pane"),
@@ -123,6 +124,8 @@ pub enum Pick {
     Provider(usize),
     Mention(String),
     Project(PathBuf),
+    /// A session to switch to, or a new one by that name.
+    Session(String),
     /// A new roster agent of this harness.
     NewAgent(&'static str),
     /// A reasoning effort; None leaves it to the CLI.
@@ -173,6 +176,7 @@ pub enum Kind {
     Projects,
     NewAgent,
     Effort,
+    Sessions,
 }
 #[derive(Default)]
 pub struct Menu {
@@ -191,6 +195,18 @@ pub enum Outcome {
     Stay,
     Close,
     Choose(Pick),
+}
+/// How long ago `at` (milliseconds since the epoch) was: "now", "5m ago".
+fn ago(at: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    match (now - at).max(0) / 1000 {
+        0..60 => "now".into(),
+        s @ 60..3600 => format!("{}m ago", s / 60),
+        s @ 3600..86400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86400),
+    }
 }
 fn fuzzy(hay: &str, needle: &str) -> bool {
     let mut it = hay.chars().flat_map(char::to_lowercase);
@@ -211,12 +227,26 @@ impl Menu {
             Kind::Projects => "Projects",
             Kind::NewAgent => "Add an agent",
             Kind::Effort => "Effort",
+            Kind::Sessions => "Sessions",
         }
     }
     /// Keep the "use what I typed" row in step with the filter.
     fn sync_custom(&mut self) {
         self.items.retain(|i| !i.custom);
         let typed = self.filter.trim();
+        if self.kind == Kind::Sessions {
+            if valid_session(typed) && !self.items.iter().any(|i| !i.section && i.label == typed) {
+                self.items.push(Item {
+                    custom: true,
+                    ..Item::new(
+                        format!("New session {typed}"),
+                        "starts in this thread's project",
+                        Pick::Session(typed.to_owned()),
+                    )
+                });
+            }
+            return;
+        }
         let Some((p, route)) = &self.custom else {
             return;
         };
@@ -728,6 +758,61 @@ impl Menu {
             items,
             custom: Some((Provider::Fake, None)),
             note: "a new thread opens in the project you pick".into(),
+            ..Default::default()
+        }
+    }
+    /// Every session: this one, the others open in this koyori, then the
+    /// rest by latest activity. A new name typed into the filter starts one.
+    pub fn sessions(rows: &[engine::git::SessionRow], open: &[(String, usize, usize)]) -> Self {
+        let mut rows: Vec<&engine::git::SessionRow> = rows.iter().collect();
+        rows.sort_by_key(|s| {
+            open.iter()
+                .position(|o| o.0 == s.name)
+                .unwrap_or(open.len())
+        });
+        let mut items = vec![Item::section("Sessions · the one you leave keeps running")];
+        for s in rows {
+            let mut detail = vec![if s.title.is_empty() {
+                "no turns yet".to_owned()
+            } else {
+                s.title.clone()
+            }];
+            detail.push(format!(
+                "{} thread{}",
+                s.threads,
+                if s.threads == 1 { "" } else { "s" }
+            ));
+            if let Some(p) = s.homes.first().or(s.projects.first()) {
+                let mut place = harness::short(Path::new(p));
+                if s.projects.len() > 1 {
+                    place.push_str(&format!(" +{}", s.projects.len() - 1));
+                }
+                detail.push(place);
+            }
+            if s.at > 0 {
+                detail.push(ago(s.at));
+            }
+            let hint = match open.iter().position(|o| o.0 == s.name) {
+                Some(0) => "here".to_owned(),
+                Some(i) if open[i].2 > 0 => "needs you".into(),
+                Some(i) if open[i].1 > 0 => format!("{} working", open[i].1),
+                Some(_) => "open".into(),
+                None if control::elsewhere(&s.name) => "in another koyori".into(),
+                None => String::new(),
+            };
+            items.push(
+                Item::new(
+                    s.name.clone(),
+                    detail.join(" · "),
+                    Pick::Session(s.name.clone()),
+                )
+                .hint(hint),
+            );
+        }
+        Self {
+            kind: Kind::Sessions,
+            items,
+            note: "type a name to start a new session".into(),
             ..Default::default()
         }
     }

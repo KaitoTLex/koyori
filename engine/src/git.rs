@@ -322,24 +322,130 @@ impl Repo {
         Ok(s)
     }
 }
+/// Checkout leases this process holds, by lease file. Sessions open side by
+/// side in one koyori share a project's lease, as one session's threads do
+/// through `sibling`; another process still finds the checkout in use.
+static HELD: std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<File>)>> =
+    std::sync::Mutex::new(Vec::new());
+/// A session as `/sessions` lists it.
+pub struct SessionRow {
+    pub name: String,
+    /// Projects of thread 1, the session itself, most recently active first.
+    pub homes: Vec<String>,
+    /// Every project one of its threads is in.
+    pub projects: Vec<String>,
+    pub threads: usize,
+    /// Its latest event, in milliseconds since the epoch; 0 before any turn.
+    pub at: i64,
+    /// Its latest prompt, first line.
+    pub title: String,
+}
 impl Store {
     pub fn attach(&mut self, state: &Path, root: &Path, enabled: bool, others: bool) -> Result<()> {
         let identity = identity(root)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(state.join(format!("root-{}-{}", identity.0, identity.1)))?;
-        lock.try_lock().context("checkout already in use")?;
+        let path = state.join(format!("root-{}-{}", identity.0, identity.1));
+        let lock = {
+            let mut held = HELD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.retain(|(_, l)| l.strong_count() > 0);
+            match held
+                .iter()
+                .find(|(p, _)| *p == path)
+                .and_then(|(_, l)| l.upgrade())
+            {
+                Some(lock) => lock,
+                None => {
+                    let lock = File::options()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(&path)?;
+                    lock.try_lock().context("checkout already in use")?;
+                    let lock = std::sync::Arc::new(lock);
+                    held.push((path, std::sync::Arc::downgrade(&lock)));
+                    lock
+                }
+            }
+        };
         let repo = Repo {
             state: state.canonicalize()?,
             root: root.into(),
             identity,
             enabled,
             others,
-            _lock: lock.into(),
+            _lock: lock,
         };
         self.install(repo)
+    }
+    /// Every session with a thread left in the list, latest activity first:
+    /// archived threads and Neovim sessions are left out.
+    pub fn sessions(&self) -> Result<Vec<SessionRow>> {
+        let editor: BTreeSet<String> = self
+            .db
+            .prepare("SELECT session FROM editor_sessions")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut rows: Vec<SessionRow> = vec![];
+        // (latest activity of a thread 1, its project) per session, and when its title was set.
+        let mut homes: Vec<Vec<(i64, String)>> = vec![];
+        let mut titled: Vec<i64> = vec![];
+        let mut q = self.db.prepare(
+            "SELECT t.project, t.session,
+                CAST(coalesce((SELECT at FROM events WHERE thread=t.id ORDER BY seq DESC LIMIT 1),0) AS INTEGER),
+                (SELECT prompt FROM turns WHERE thread=t.id ORDER BY ordinal DESC LIMIT 1)
+            FROM threads t WHERE instr(t.session,'~')=0",
+        )?;
+        let mut found = q.query([])?;
+        while let Some(r) = found.next()? {
+            let (project, session): (String, String) = (r.get(0)?, r.get(1)?);
+            let (at, prompt): (i64, Option<String>) = (r.get(2)?, r.get(3)?);
+            let (name, first) = match session.split_once('#') {
+                Some((name, n)) if n.parse::<usize>().is_ok_and(|n| (2..=64).contains(&n)) => {
+                    (name, false)
+                }
+                Some(_) => continue,
+                None => (session.as_str(), true),
+            };
+            if editor.contains(name) {
+                continue;
+            }
+            let i = match rows.iter().position(|s| s.name == name) {
+                Some(i) => i,
+                None => {
+                    rows.push(SessionRow {
+                        name: name.to_owned(),
+                        homes: vec![],
+                        projects: vec![],
+                        threads: 0,
+                        at: 0,
+                        title: String::new(),
+                    });
+                    homes.push(vec![]);
+                    titled.push(-1);
+                    rows.len() - 1
+                }
+            };
+            let s = &mut rows[i];
+            s.threads += 1;
+            s.at = s.at.max(at);
+            if !s.projects.contains(&project) {
+                s.projects.push(project.clone());
+            }
+            if let Some(p) = prompt.filter(|_| at >= titled[i]) {
+                titled[i] = at;
+                s.title = p.lines().next().unwrap_or_default().trim().to_owned();
+            }
+            if first {
+                homes[i].push((at, project));
+            }
+        }
+        for (s, mut h) in rows.iter_mut().zip(homes) {
+            h.sort_by_key(|x| std::cmp::Reverse(x.0));
+            s.homes = h.into_iter().map(|x| x.1).collect();
+        }
+        rows.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.name.cmp(&b.name)));
+        Ok(rows)
     }
     /// The attached checkout's root.
     pub fn root(&self) -> Option<&Path> {

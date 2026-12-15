@@ -63,7 +63,7 @@ fn winsize((w, h): (u16, u16)) -> libc::winsize {
     }
 }
 impl Pty {
-    fn start(size: (u16, u16)) -> Result<Self> {
+    fn start(size: (u16, u16), session: &str) -> Result<Self> {
         let shell = PathBuf::from(env::var_os("SHELL").context("Set SHELL to absolute bash path")?);
         ensure!(
             shell.is_absolute() && shell.ends_with("bash"),
@@ -97,7 +97,7 @@ impl Pty {
             .args(["--trust-workspace", "--pty-worker"])
             .env_clear()
             .env("PATH", path)
-            .env("KOYORI_SESSION", session_name())
+            .env("KOYORI_SESSION", session)
             .env(
                 "XDG_RUNTIME_DIR",
                 env::var_os("XDG_RUNTIME_DIR").context("runtime required")?,
@@ -353,7 +353,7 @@ impl App {
             Char('+') if t.pty.is_none() => {
                 ensure!(w >= 32 && h >= 12, "Resize before starting");
                 *t = Terminal {
-                    pty: Some(Pty::start(dims)?),
+                    pty: Some(Pty::start(dims, &self.session)?),
                     capture: true,
                     ..Default::default()
                 };

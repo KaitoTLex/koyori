@@ -216,7 +216,7 @@ impl Run {
         if let Some(home) = env::var_os("CODEX_HOME") {
             cmd.env("CODEX_HOME", home);
         }
-        let mut io = Pipes::spawn(&mut cmd, None)?;
+        let mut io = Pipes::spawn(&mut cmd, None, &launch.session)?;
         io.send(json!({"id":0,"method":"initialize","params":{
             "clientInfo":{"name":"koyori","title":"koyori","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":false,"optOutNotificationMethods":QUIET}}}))?;

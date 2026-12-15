@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn page(r: &Request, db: &Store, deck: &mut tabs::Deck<'_>, session: &str) -> Value {
+pub(super) fn page(r: &Request, db: &Store, deck: &mut tabs::Deck, session: &str) -> Value {
     let fail = |code| error(&r.id, code);
     let args = &r.args;
     if args.turn.is_some() || args.versions.is_some() {

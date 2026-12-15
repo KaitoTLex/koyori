@@ -1,6 +1,5 @@
-//! Hakui Koyori in braille dots, drawn in one color: the line art of a chibi
-//! illustration thinned to single dots, in three sizes; the two larger ones
-//! carry its "ずのー!".
+//! Hakui Koyori traced in single-dot braille strokes at three sizes.
+//! Smaller portraits omit fine details to keep the outlines clear.
 const LARGE: &str = include_str!("art/koyori-large.txt");
 const MEDIUM: &str = include_str!("art/koyori-medium.txt");
 const SMALL: &str = include_str!("art/koyori-small.txt");

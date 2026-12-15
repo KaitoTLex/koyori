@@ -99,6 +99,10 @@ fn theme_and_binding_reject() {
     assert!(!c.keys.contains_key(" f") && !c.keys.contains_key("j"));
     assert!(config::parse("vim=true").unwrap().keys.contains_key(" v"));
     assert!(!config::defaults().unwrap().keys.contains_key(" v"));
+    // The sessions chord leaves Vim's leader send and newline alone.
+    let vim = config::parse("vim=true").unwrap();
+    assert_eq!(vim.keys.get(" S"), Some(&Action::Sessions));
+    assert!(vim.keys.contains_key(" ss") && vim.keys.contains_key(" sn"));
     assert!(config::parse("harness='fake'").unwrap().harness == Some(Provider::Fake));
     assert!(config::parse("harness='codex'").unwrap().harness == Some(Provider::Codex));
     assert!(config::parse("harness='opencode'").is_err());

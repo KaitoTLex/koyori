@@ -60,6 +60,8 @@ pub struct Launch {
     pub subagent: Option<usize>,
     /// One of EFFORTS; None leaves it to the CLI.
     pub effort: Option<String>,
+    /// The thread's koyori session, the agent's KOYORI_SESSION.
+    pub session: String,
 }
 /// Effort levels, lowest first, as Claude Code's `--effort` takes them. Codex
 /// and Antigravity get the nearest level the model offers.
@@ -415,7 +417,7 @@ impl Run {
                 .arg(MCP_TOOLS)
                 .env("MCP_TOOL_TIMEOUT", "3600000");
         }
-        let mut io = Pipes::spawn(&mut cmd, gateway)?;
+        let mut io = Pipes::spawn(&mut cmd, gateway, &launch.session)?;
         io.send(json!({"type":"user","message":{"role":"user","content":launch.prompt(&db.history().last().unwrap().prompt)},"parent_tool_use_id":null,"session_id":""}))?;
         Ok(Self {
             monitor,

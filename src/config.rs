@@ -164,6 +164,8 @@ fn build(layers: Vec<Layer>, vim: bool) -> Result<Config> {
         (" A", Agents),
         (" @", Dispatch),
         (" P", Project),
+        // Not `s`: with vim = true, `ss` sends and `sn` adds a newline.
+        (" S", Sessions),
         (" X", Nuke),
         (" ?", Help),
         (" q", Quit),

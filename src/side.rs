@@ -61,6 +61,8 @@ pub struct InboxRow {
     pub text: String,
     /// Board card id and the project it belongs to.
     pub card: Option<(i64, PathBuf)>,
+    /// Another session's turn in this project: Enter switches to it.
+    pub session: Option<String>,
 }
 /// What a left-pane row points at.
 #[derive(Clone, PartialEq, Debug)]
@@ -450,21 +452,14 @@ pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme
     let a = i.app;
     let mut lines: Vec<Line<'static>> = vec![];
     lines.push(Line::styled(ui::fit(&i.title, w), style(5).bold()));
-    lines.push(Line::styled(
-        ui::fit(
-            &format!(
-                "#{} · {}",
-                a.tab,
-                if a.project.as_os_str().is_empty() {
-                    String::new()
-                } else {
-                    harness::short(&a.project)
-                }
-            ),
-            w,
-        ),
-        style(4),
-    ));
+    let mut place = vec![format!("#{}", a.tab)];
+    if !a.session.is_empty() {
+        place.insert(0, a.session.clone());
+    }
+    if !a.project.as_os_str().is_empty() {
+        place.push(harness::short(&a.project));
+    }
+    lines.push(Line::styled(ui::fit(&place.join(" · "), w), style(4)));
     lines.push(Line::default());
     let harness = a.route.label();
     lines.push(Line::from(vec![

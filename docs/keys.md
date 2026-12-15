@@ -26,6 +26,7 @@ koyori follows opencode's defaults where it has the same action, so habits trans
 | `session.interrupt` | escape | **differs**: Ctrl-C interrupts a running turn; Esc is reading mode |
 | `agent.cycle` | shift+tab | **differs**: Tab cycles the lanes Build → Plan → Docs; Shift-Tab goes back |
 | `session.sidebar.toggle` | `<leader>` b | same: shows or hides the side panes |
+| `session.list` | `<leader>` l | **differs**: `<leader>` S (`l` focuses the right pane, `s` begins Vim's `ss`); `/sessions` as in opencode, switching live |
 | `pane.focus.left`, `pane.focus.right` | `<leader>` left, right | `<leader>` h, l |
 | `/new`, `/models`, `/editor`, `/connect` | slash commands[23][37] | `/new`, `/model` (`/models` also runs), `/editor`, `/connect` |
 
@@ -62,7 +63,7 @@ Pasted, recalled, editor-returned and recovered text is never run as a command, 
 
 A prompt that is a single `/word` (no spaces) shows matching commands, prefix matches first, then names containing the text. Enter runs the highlighted command, Tab completes it, ↑/↓ or Ctrl-P/Ctrl-N move (wrapping) and Esc hides the popup for that exact text. Enter on any `/name` runs that action even without a popup: registry names (`/toggle-docs`, `/harness`, `/new-thread`, `/next-lane`, `/pane-left`, `/projects`) and aliases (`/models`, `/exit`, `/prev`, `/spawn`) work too. An unknown name stays in the prompt with an error.
 
-`/new` `/model` `/effort` `/agents` `/subagent` `/build` `/plan` `/docs` `/permissions` `/clear` `/nuke` `/project` `/sidebar` `/connect` `/editor` `/interrupt` `/review` `/inbox` `/todos` `/activity` `/files` `/diff` `/terminal` `/dequeue` `/handoff` `/vsplit` `/split` `/next` `/previous` `/worktrees` `/worktree` `/recover` `/trust` `/help` `/quit`
+`/new` `/sessions` `/model` `/effort` `/agents` `/subagent` `/build` `/plan` `/docs` `/permissions` `/clear` `/nuke` `/project` `/sidebar` `/connect` `/editor` `/interrupt` `/review` `/inbox` `/todos` `/activity` `/files` `/diff` `/terminal` `/dequeue` `/handoff` `/vsplit` `/split` `/next` `/previous` `/worktrees` `/worktree` `/recover` `/trust` `/help` `/quit`
 
 `/agents` opens the [Agents screen](#agents-screen) and `/subagent` the dispatch picker. `/build`, `/plan` and `/docs` switch [lanes](#lanes); `/docs` toggles between Docs and Build. `/permissions` turns permission prompts off for this thread after a `y`/`n` question, or back on without one. `/effort` opens the [effort](#effort) list. `/clear` removes finished and failed notices from the inbox of every open project; gates and proposals stay. `/nuke` clears the whole left pane, as [`X`](#side-panes) there. `/project` opens the [project menu](#menus-forms-and-confirmations), `/sidebar` shows or hides the [side panes](#side-panes), and `/worktrees` (registry name `projects`) is the former Projects panel: sessions and Git worktrees of this checkout.
 
@@ -143,7 +144,7 @@ Ctrl-X in the prompt, as opencode's leader; Space while reading, where Ctrl-X wo
 | `e` | edit the prompt in `$EDITOR` | `i` | inbox |
 | `p` | command palette | `o` | todos |
 | `d` | Docs lane on or off | `a` | activity |
-| `X` | clear the left pane (asks first) | | |
+| `X` | clear the left pane (asks first) | `S` | [sessions](../README.md#sessions): switch live, or start one |
 | `w` `n` / `t` / `T` | new, next, previous thread | `w` `h j k l`, `v s`, `c`, `=` | as Ctrl-W |
 
 In the conversation, leader `k` goes to reading mode and leader `j` to the prompt; in a side pane they move within it. Leader `x` stops the thread's turn and every subagent below it, queued ones included.
@@ -158,7 +159,7 @@ From 118 columns the left pane (32 columns) sits beside the conversation; from 1
 
 Leader `h` focuses the left pane and leader `l` the right one; leader `l` from the left pane, or `h` from the right one, returns to the conversation. A focused pane takes plain keys; the leader, Ctrl-P and other modified keys work as usual. Focus returns to the prompt or to reading mode, whichever it came from.
 
-**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number. Then **Recents** with its count: every thread of the session as a tree, under purple project names when threads span several projects (with one project the names are left out; the right pane shows it) with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
+**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number; a turn of another session in the same project is named `NAME #n`, and Enter on it switches to that session. Then **Recents** with its count: every thread of the session as a tree, under purple project names when threads span several projects (with one project the names are left out; the right pane shows it) with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
 
 | Key | Action |
 |---|---|

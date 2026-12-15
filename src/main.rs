@@ -46,7 +46,7 @@ fn lookup(name:&str)->Result<Action>{match name{"q"|"q!"|"qa"|"qa!"|"quit!"=>Ok(
 actions!(Hello=>"hello",Actions=>"actions",Status=>"status",Compose=>"compose",Append=>"append",OpenLine=>"open-line",Newline=>"newline",Send=>"send",Command=>"command",Help=>"help",Interrupt=>"interrupt",Quit=>"quit",Top=>"top",Bottom=>"bottom",Up=>"up",Down=>"down",Edit=>"edit-normal",Redo=>"edit-redo",PickHarness=>"harness",ReviewRequest=>"review",Projects=>"projects",Diff=>"diff",Worktree=>"worktree",Recover=>"recover",Files=>"files",Terminal=>"terminal",Todos=>"todos",Activity=>"activity",Inbox=>"inbox",Dequeue=>"dequeue",ToggleDocs=>"toggle-docs",
 Handoff=>"handoff",NewTab=>"new-thread",NextTab=>"next-tab",PrevTab=>"previous-tab",LeftPane=>"focus-left",RightPane=>"focus-right",Above=>"focus-up",Below=>"focus-down",Vertical=>"vsplit",Horizontal=>"split",CloseView=>"close-view",Equal=>"equalize",
 Commands=>"commands",Connect=>"connect",EditPrompt=>"edit-prompt",PageDown=>"page-down",PageUp=>"page-up",Trust=>"trust",
-Agents=>"agents",Dispatch=>"dispatch",Permissions=>"permissions",ClearInbox=>"clear",Project=>"project",PaneLeft=>"pane-left",PaneRight=>"pane-right",PaneUp=>"pane-up",PaneDown=>"pane-down",Sidebar=>"sidebar",NextLane=>"next-lane",PrevLane=>"previous-lane",BuildLane=>"build",PlanLane=>"plan",Nuke=>"nuke",Effort=>"effort");
+Agents=>"agents",Dispatch=>"dispatch",Permissions=>"permissions",ClearInbox=>"clear",Project=>"project",PaneLeft=>"pane-left",PaneRight=>"pane-right",PaneUp=>"pane-up",PaneDown=>"pane-down",Sidebar=>"sidebar",NextLane=>"next-lane",PrevLane=>"previous-lane",BuildLane=>"build",PlanLane=>"plan",Nuke=>"nuke",Effort=>"effort",Sessions=>"sessions");
 mod files;
 mod gates;
 mod harness;
@@ -318,9 +318,122 @@ fn main() -> Result<()> {
         .build()?
         .block_on(run(token, cli, named))
 }
-static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-fn session_name() -> &'static str {
-    SESSION.get().expect("owner initialized")
+/// A session name: 1 to 48 of `A-Za-z0-9._-`, not `.` or `..`.
+fn valid_session(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+/// A session open behind the one on screen: its turns keep running and its
+/// socket answers for it.
+struct Open {
+    name: String,
+    _guard: control::Guard,
+    rx: tokio::sync::mpsc::Receiver<control::Mail>,
+    app: App,
+    db: Store,
+    deck: tabs::Deck,
+    /// Its open thread finished a turn while it was in the background.
+    unread: bool,
+}
+/// Open session `name` beside the one on screen, as a launch with
+/// `--session name` would: its thread 1 in its own project (the open
+/// thread's for a new session), then its other threads.
+async fn open_session(
+    name: &str,
+    here: &App,
+    db: &Store,
+    cfg: &config::Config,
+    base: &Path,
+    checkpoints: (bool, bool),
+    harness: Option<Provider>,
+) -> Result<Open> {
+    ensure!(valid_session(name), "choose a valid session name");
+    ensure!(
+        !control::elsewhere(name),
+        "{name} is open in another koyori"
+    );
+    let homes = db
+        .sessions()?
+        .into_iter()
+        .find(|s| s.name == name)
+        .map(|s| s.homes)
+        .unwrap_or_default();
+    let project = homes
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| *p == here.project)
+        .or_else(|| homes.iter().map(PathBuf::from).find(|p| p.is_dir()))
+        .unwrap_or_else(|| here.project.clone());
+    let (guard, rx) = control::listen(base.join(format!("{name}.sock"))).await?;
+    let mut store = Store::open(
+        &here.state,
+        project.to_str().context("non-UTF8 project")?,
+        name,
+    )?;
+    store.attach(&here.state, &project, checkpoints.0, checkpoints.1)?;
+    let first = roster::ready(cfg).into_iter().next().map(|(_, a)| a);
+    let route = harness.or(cfg.harness).unwrap_or_else(|| {
+        first
+            .as_ref()
+            .map_or(Provider::Fake, roster::Agent::provider)
+    });
+    // Trust is per folder: saved, or given to this launch's own folder.
+    let trusted = harness::trusted(&here.state, &project)
+        || (here.options.is_some() && here.project == project);
+    let mut app = App {
+        rules: gates::Rules::load(&project)?,
+        route,
+        options: trusted.then(|| cfg.claude.clone()),
+        embedded: here.embedded,
+        in_vim: here.in_vim,
+        state: here.state.clone(),
+        project: project.clone(),
+        session: name.to_owned(),
+        vim: cfg.vim,
+        ..Default::default()
+    };
+    if let Some(a) = first.filter(|a| a.provider() == route) {
+        app.assign(&a, cfg);
+    }
+    app.load(&store, cfg)?;
+    app.refresh_skip(cfg);
+    if app.rules.durable_drafts {
+        ensure!(
+            !here.state.canonicalize()?.starts_with(&project),
+            "keep draft storage outside project"
+        );
+    }
+    app.recover_work(&store)?;
+    app.focus_composer();
+    let deck = tabs::Deck::open(name, &app, &store, cfg, checkpoints)?;
+    Ok(Open {
+        name: name.to_owned(),
+        _guard: guard,
+        rx,
+        app,
+        db: store,
+        deck,
+        unread: false,
+    })
+}
+/// The open sessions for the screen and /sessions: this one first, then the
+/// others with their running turns and approvals. When this one has nothing
+/// to say, the first of them that needs a look does, in the status row.
+fn list_sessions(app: &mut App, here: &str, others: &[Open]) {
+    app.sessions = vec![(here.to_owned(), 0, 0)];
+    for o in others {
+        let (running, approvals, attention) = o.deck.summary(&o.app, &o.db, o.unread);
+        app.sessions.push((o.name.clone(), running, approvals));
+        if app.attention.is_empty()
+            && let Some(a) = attention
+        {
+            app.attention = a;
+        }
+    }
 }
 async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> Result<()> {
     let gateway = if let (Some(name), Some(model)) = (&cli.route, &cli.model) {
@@ -386,21 +499,13 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
         return Ok(());
     }
     let cwd = env::current_dir()?.canonicalize()?;
-    let session = cli.session.unwrap_or_else(|| {
+    let mut session = cli.session.unwrap_or_else(|| {
         cwd.file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned()
     });
-    ensure!(
-        (1..=48).contains(&session.len())
-            && session != "."
-            && session != ".."
-            && session
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "choose a valid --session"
-    );
+    ensure!(valid_session(&session), "choose a valid --session");
     let runtime =
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR required")?);
     control::private(&runtime, false)?;
@@ -473,9 +578,8 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
         println!("{}", v["result"]);
         return Ok(());
     }
-    let (_guard, mut rx) = control::listen(path.clone()).await?;
+    let (mut guard, mut rx) = control::listen(path.clone()).await?;
     control::arm(&path)?;
-    SESSION.set(session.clone()).expect("single owner");
     let instance = named
         .as_ref()
         .map_or_else(engine::id, |(_, nonce)| nonce.clone());
@@ -524,6 +628,7 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
         bridge: bridge::Bridge::new(token),
         state: state.clone(),
         project: cwd.clone(),
+        session: session.clone(),
         ..Default::default()
     };
     if let Some(a) = first.filter(|a| a.provider() == provider && app.gateway.is_none() && !pinned)
@@ -557,6 +662,9 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
         &boot,
         (cli.checkpoints, cli.include_untracked),
     )?;
+    // Sessions opened from /sessions, behind the one on screen.
+    let mut others: Vec<Open> = vec![];
+    let checkpoints = (cli.checkpoints, cli.include_untracked);
     let mut cfg = config::Config::default();
     let mut reload = Instant::now();
     let mut tick = reload;
@@ -617,6 +725,16 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
             dirty |= start.elapsed() < Duration::from_millis(1000)
         }
         dirty |= deck.advance(&mut app, &mut db, now >= tick, &cfg)?;
+        // Sessions in the background keep working; only what they report redraws.
+        for o in &mut others {
+            let before = o.deck.summary(&o.app, &o.db, o.unread);
+            let live = o.db.live();
+            if let Err(e) = o.deck.advance(&mut o.app, &mut o.db, now >= tick, &cfg) {
+                app.notice = format!("{}: {e}", o.name);
+            }
+            o.unread |= live && !o.db.live();
+            dirty |= before != o.deck.summary(&o.app, &o.db, o.unread);
+        }
         if now >= tick {
             tick = now + Duration::from_millis(120);
         }
@@ -644,8 +762,13 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
             let (w, h) = terminal::size()?;
             app.width = w;
             deck.describe(&mut app, h);
+            list_sessions(&mut app, &session, &others);
             screen.draw(|f| deck.draw(f, &mut app, &db, &cfg))?;
         }
+        let names: Vec<&str> = std::iter::once(session.as_str())
+            .chain(others.iter().map(|o| o.name.as_str()))
+            .collect();
+        let names = serde_json::json!(names);
         for _ in 0..32 {
             let Ok((req, reply)) = rx.try_recv() else {
                 break;
@@ -666,10 +789,46 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
                 r["visible"] = app.visible.into();
                 r["pending_total"] = app.total_pending.into();
                 r["notifications"] = app.notifications.into();
+                r["sessions"] = names.clone();
             }
             app.sync_work(&mut db)?;
             let _ = reply.send(response);
             dirty |= was != db.live() || revision != app.editor.revision;
+        }
+        // Each session's socket answers for that session.
+        for o in &mut others {
+            for _ in 0..32 {
+                let Ok((req, reply)) = o.rx.try_recv() else {
+                    break;
+                };
+                if reply.is_closed() {
+                    continue;
+                }
+                let was = o.db.live();
+                let mut response = control::route(
+                    req,
+                    &mut o.app,
+                    &cfg,
+                    &mut o.db,
+                    &o.name,
+                    &instance,
+                    &mut o.deck,
+                );
+                if response["result"].get("draft_bytes").is_some() {
+                    o.deck.describe(&mut o.app, screen.size()?.height);
+                    let r = &mut response["result"];
+                    r["background"] = o.deck.status();
+                    r["tab"] = o.app.tab.into();
+                    r["tabs"] = o.app.tabs.into();
+                    r["visible"] = o.app.visible.into();
+                    r["pending_total"] = o.app.total_pending.into();
+                    r["notifications"] = o.app.notifications.into();
+                    r["sessions"] = names.clone();
+                }
+                o.app.sync_work(&mut o.db)?;
+                let _ = reply.send(response);
+                dirty |= was != o.db.live();
+            }
         }
         for _ in 0..64 {
             if watch_tty && hung_up() {
@@ -692,7 +851,71 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
                     if let Err(e) = result.and_then(|_| deck.apply(&mut app, &mut db, &cfg)) {
                         app.notice = e.to_string()
                     }
+                    if let Some(name) = app.switch.take() {
+                        let found = if pinned {
+                            Err(anyhow::anyhow!(
+                                "This koyori belongs to a Neovim session; use :KoyoriReopen"
+                            ))
+                        } else if name == session {
+                            Ok(None)
+                        } else if let Some(i) = others.iter().position(|o| o.name == name) {
+                            Ok(Some(i))
+                        } else {
+                            let harness = cli.harness;
+                            open_session(&name, &app, &db, &cfg, &base, checkpoints, harness)
+                                .await
+                                .map(|o| {
+                                    others.push(o);
+                                    Some(others.len() - 1)
+                                })
+                        };
+                        match found {
+                            Err(e) => app.notice = e.to_string(),
+                            Ok(None) => app.notice = format!("Already in {session}"),
+                            Ok(Some(i)) => {
+                                use std::mem::swap;
+                                let o = &mut others[i];
+                                // These belong to the terminal, not a session (as in Deck::focus).
+                                app.bridge.invalidate_edit();
+                                swap(&mut app, &mut o.app);
+                                swap(&mut app.editor, &mut o.app.editor);
+                                swap(&mut app.bridge, &mut o.app.bridge);
+                                swap(&mut app.generation, &mut o.app.generation);
+                                swap(&mut app.config_error, &mut o.app.config_error);
+                                swap(&mut app.width, &mut o.app.width);
+                                swap(&mut db, &mut o.db);
+                                swap(&mut deck, &mut o.deck);
+                                swap(&mut rx, &mut o.rx);
+                                swap(&mut guard, &mut o._guard);
+                                swap(&mut session, &mut o.name);
+                                o.unread = false;
+                                // The panes stay as the user set them; focus leaves them.
+                                deck.side.shown = o.deck.side.shown;
+                                deck.side.folded.clone_from(&o.deck.side.folded);
+                                if o.deck.side.focus != side::Pane::Center {
+                                    o.deck.side.focus = side::Pane::Center;
+                                    o.app.mode = o.deck.side.back;
+                                }
+                                // As when the terminal loses focus.
+                                o.app.docs.suspend();
+                                let running = o.deck.summary(&o.app, &o.db, false).0;
+                                app.notice = if running > 0 {
+                                    format!("Session {session} · {} keeps running", o.name)
+                                } else {
+                                    format!("Session {session}")
+                                };
+                                // Files, the shell and diffs follow the open thread's project.
+                                if !app.project.as_os_str().is_empty()
+                                    && env::current_dir().ok().as_ref() != Some(&app.project)
+                                    && let Err(e) = env::set_current_dir(&app.project)
+                                {
+                                    app.notice = format!("{}: {e}", app.project.display());
+                                }
+                            }
+                        }
+                    }
                     deck.describe(&mut app, screen.size()?.height);
+                    list_sessions(&mut app, &session, &others);
                 }
                 Event::Paste(s) => app.paste(s),
                 Event::FocusGained => focused = true,
@@ -730,5 +953,9 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
         }
         tokio::select! {_=hup.recv()=>break,_=term.recv()=>break,_=interrupt.recv()=>break,_=tokio::time::sleep(Duration::from_millis(16))=>()}
     }
-    deck.stop(&mut app, &mut db)
+    let mut stopped = deck.stop(&mut app, &mut db);
+    for o in &mut others {
+        stopped = stopped.and(o.deck.stop(&mut o.app, &mut o.db));
+    }
+    stopped
 }

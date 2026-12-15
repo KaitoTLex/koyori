@@ -201,7 +201,7 @@ impl Run {
                 "env":m.env.iter().map(|(k, v)| json!({"name":k,"value":v})).collect::<Vec<_>>()}]),
             None => json!([]),
         };
-        let mut io = Pipes::spawn(&mut cmd, None)?;
+        let mut io = Pipes::spawn(&mut cmd, None, &launch.session)?;
         io.send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":1,
             "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},

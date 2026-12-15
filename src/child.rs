@@ -27,8 +27,12 @@ pub fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
     Ok(())
 }
 impl Pipes {
-    pub fn spawn(cmd: &mut Command, gateway: Option<&provider::Gateway>) -> Result<Self> {
-        cmd.env("KOYORI_SESSION", session_name());
+    pub fn spawn(
+        cmd: &mut Command,
+        gateway: Option<&provider::Gateway>,
+        session: &str,
+    ) -> Result<Self> {
+        cmd.env("KOYORI_SESSION", session);
         for k in [
             "HOME",
             "PATH",

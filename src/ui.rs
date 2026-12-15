@@ -442,6 +442,18 @@ pub fn draw_in(
     if a.other_running > 0 && !a.panes {
         status.push(format!("{} working in background", a.other_running));
     }
+    // Other sessions open in this koyori are on no pane.
+    let busy: Vec<&(String, usize, usize)> =
+        a.sessions.iter().skip(1).filter(|s| s.1 > 0).collect();
+    match busy[..] {
+        [] => (),
+        [(name, n, _)] => status.push(format!("{n} working in {name}")),
+        _ => status.push(format!(
+            "{} working in {} sessions",
+            busy.iter().map(|s| s.1).sum::<usize>(),
+            busy.len()
+        )),
+    }
     if !a.attention.is_empty() {
         status.push(a.attention.clone());
     }
@@ -928,15 +940,26 @@ fn confirm(f: &mut Frame, a: &App, area: Rect, live: bool, p: &theme::Palette) {
         harness::short(&a.project)
     };
     let (title, body, keys): (String, Vec<String>, &str) = match a.ask {
-        input::Ask::Quit => (
-            "Quit?".into(),
-            vec![format!(
+        input::Ask::Quit => {
+            let (running, pending) = a
+                .sessions
+                .iter()
+                .skip(1)
+                .fold((0, 0), |(r, p), s| (r + s.1, p + s.2));
+            let mut body = vec![format!(
                 "Stops {} running turns; {} approvals pending.",
-                a.other_running + usize::from(live),
-                a.total_pending
-            )],
-            "y quit  n stay",
-        ),
+                a.other_running + usize::from(live) + running,
+                a.total_pending + pending
+            )];
+            if a.sessions.len() > 1 {
+                body.push(format!(
+                    "That includes {} other open session{}.",
+                    a.sessions.len() - 1,
+                    if a.sessions.len() == 2 { "" } else { "s" }
+                ));
+            }
+            ("Quit?".into(), body, "y quit  n stay")
+        }
         input::Ask::Trust => (
             "Trust this folder?".into(),
             match (a.previous, a.route) {

@@ -12,7 +12,7 @@ koyori inbox
 koyori tail --after 0
 ```
 
-`--session` wins over the environment, then the project basename. The selected name and runtime directory are passed to interactive shell and harness children. `ls` scans the private runtime directory and verifies each session by querying it. There is no server outside the TUI. Use SSH to run the CLI there, not to forward the socket. The controller checks private directories, socket permissions and the peer UID. A process of your own UID may still read or alter files: this is not containment.
+`--session` wins over the environment, then the project basename. The selected name and runtime directory are passed to interactive shell and harness children. A session opened from `/sessions` binds its own socket in the same koyori, with the same `instance`, and answers for itself whether or not it is on screen: its `status` reports its own `session` and `project`, plus `sessions`, every session open in that koyori with the one on screen first. Its threads' shells and agents get its name, and its agents' `delegate` server uses its socket. `ls` scans the private runtime directory and verifies each session by querying it. There is no server outside the TUI. Use SSH to run the CLI there, not to forward the socket. The controller checks private directories, socket permissions and the peer UID. A process of your own UID may still read or alter files: this is not containment.
 
 ## Frames
 

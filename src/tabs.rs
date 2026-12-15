@@ -21,8 +21,8 @@ struct Split {
     second: usize,
     vertical: bool,
 }
-pub struct Deck<'a> {
-    session: &'a str,
+pub struct Deck {
+    session: String,
     state: PathBuf,
     /// --checkpoints and --include-untracked, for other projects' checkouts.
     checkpoints: (bool, bool),
@@ -57,6 +57,7 @@ fn fresh(source: &App) -> App {
         state: source.state.clone(),
         vim: source.vim,
         project: source.project.clone(),
+        session: source.session.clone(),
         ..Default::default()
     };
     app.focus_composer();
@@ -132,16 +133,16 @@ fn answer(t: &engine::Turn) -> String {
     }
     trimmed[..end].to_owned()
 }
-impl<'a> Deck<'a> {
+impl Deck {
     pub fn open(
-        session: &'a str,
+        session: &str,
         app: &App,
         db: &Store,
         cfg: &config::Config,
         checkpoints: (bool, bool),
     ) -> Result<Self> {
         let mut deck = Self {
-            session,
+            session: session.to_owned(),
             state: app.state.clone(),
             checkpoints,
             active: 1,
@@ -207,19 +208,19 @@ impl<'a> Deck<'a> {
     fn store_in(&self, root: &Path, number: usize, db: &Store) -> Result<Store> {
         if db.root() == Some(root) {
             return db
-                .sibling(self.session, number, true)?
+                .sibling(&self.session, number, true)?
                 .context("thread unavailable");
         }
         if let Some(p) = self.parked.iter().find(|p| p.db.root() == Some(root)) {
             return p
                 .db
-                .sibling(self.session, number, true)?
+                .sibling(&self.session, number, true)?
                 .context("thread unavailable");
         }
         Store::open_elsewhere(
             &self.state,
             root,
-            self.session,
+            &self.session,
             number,
             self.checkpoints.0,
             self.checkpoints.1,
@@ -347,7 +348,7 @@ impl<'a> Deck<'a> {
         ensure!(self.parked.len() + 1 < 32, "32 threads open");
         ensure!(!task.trim().is_empty(), "empty task");
         let number = self.next_number();
-        let session = self.session;
+        let session = self.session.clone();
         let (pa, pd) = self.pair(parent, app, db).context("parent thread gone")?;
         pa.refresh_skip(cfg);
         let mut child = fresh(pa);
@@ -361,7 +362,7 @@ impl<'a> Deck<'a> {
         child.job = Job::Queued;
         child.depth = pa.depth + 1;
         let mut store = pd
-            .sibling(session, number, true)?
+            .sibling(&session, number, true)?
             .context("thread unavailable")?;
         child.save_meta(&mut store)?;
         let thread = store.thread.clone();
@@ -996,6 +997,12 @@ impl<'a> Deck<'a> {
             _ => None,
         };
         let Some(n) = self.selected_thread() else {
+            if let Some(side::Target::Inbox(i)) = self.side.selected()
+                && let Some(s) = self.inbox.get(*i).and_then(|r| r.session.clone())
+            {
+                self.side.go(Pane::Center, app);
+                app.switch = Some(s);
+            }
             return Ok(());
         };
         if n != self.active {
@@ -1124,6 +1131,30 @@ impl<'a> Deck<'a> {
             })
             .unwrap_or_default();
     }
+    /// For a session in the background: its running turns, pending
+    /// approvals, and the thread that most needs a look, if any.
+    pub fn summary(&self, app: &App, db: &Store, unread: bool) -> (usize, usize, Option<String>) {
+        let running = usize::from(db.live()) + self.parked.iter().filter(|p| p.db.live()).count();
+        let approvals =
+            app.approvals() + self.parked.iter().map(|p| p.app.approvals()).sum::<usize>();
+        let state = |n: usize, d: &Store| {
+            let s = d.history().last().map_or("updated", |t| t.state.as_str());
+            format!("{} #{n} {s}", self.session)
+        };
+        let attention = if app.approvals() > 0 {
+            Some(format!("{} #{} needs review", self.session, self.active))
+        } else if let Some(p) = self.parked.iter().find(|p| p.app.approvals() > 0) {
+            Some(format!("{} #{} needs review", self.session, p.number))
+        } else if unread && !db.live() {
+            Some(state(self.active, db))
+        } else {
+            self.parked
+                .iter()
+                .find(|p| p.app.unread)
+                .map(|p| state(p.number, &p.db))
+        };
+        (running, approvals, attention)
+    }
     pub fn target(&mut self, thread: &str) -> Option<(&App, &mut Store)> {
         self.parked
             .iter_mut()
@@ -1242,6 +1273,7 @@ impl<'a> Deck<'a> {
                         kind: side::Kind::Approval,
                         text: r.summary(),
                         card: None,
+                        session: None,
                     });
                 }
             }
@@ -1250,7 +1282,7 @@ impl<'a> Deck<'a> {
             if name == self.session {
                 Some(1)
             } else {
-                name.strip_prefix(self.session)?
+                name.strip_prefix(self.session.as_str())?
                     .strip_prefix('#')?
                     .parse()
                     .ok()
@@ -1279,9 +1311,17 @@ impl<'a> Deck<'a> {
             if kind == side::Kind::Done && n == Some(self.active) && project == app.project {
                 continue;
             }
-            let title = n
-                .and_then(|n| threads.iter().find(|t| t.number == n))
-                .map(|t| t.title.clone());
+            // Another session's turn in this project, unless archived since.
+            let other = n
+                .is_none()
+                .then(|| c.session.split_once('#').unwrap_or((&c.session, "1")))
+                .filter(|(s, k)| !s.contains('~') && !k.contains('~'));
+            let title = match other {
+                Some((s, k)) => Some(format!("{s} #{k}")),
+                None => n
+                    .and_then(|n| threads.iter().find(|t| t.number == n))
+                    .map(|t| t.title.clone()),
+            };
             let text = match kind {
                 side::Kind::Done => format!("finished · {}", title.unwrap_or_default()),
                 side::Kind::Failed => format!("{} · {}", c.title, title.unwrap_or_default()),
@@ -1292,6 +1332,7 @@ impl<'a> Deck<'a> {
                 kind,
                 text,
                 card: Some((c.id, project)),
+                session: other.map(|(s, _)| s.to_owned()),
             });
         }
         out
@@ -1373,7 +1414,7 @@ impl<'a> Deck<'a> {
                 );
             }
         }
-        ui::draw_in(f, app, c, self.session, db.history(), area);
+        ui::draw_in(f, app, c, &self.session, db.history(), area);
         if left.is_none() && right.is_none() {
             return;
         }

@@ -256,6 +256,13 @@ pub struct App {
     pub nuke: bool,
     /// koyori wrote its own config (the Agents screen): reload it before the next key.
     pub reload: bool,
+    /// The session this thread belongs to: KOYORI_SESSION for its agents.
+    pub session: String,
+    /// A session picked in /sessions; the event loop switches to it.
+    pub switch: Option<String>,
+    /// Sessions open in this koyori, this one first, with their running
+    /// turns and pending approvals (the event loop sets these).
+    pub sessions: Vec<(String, usize, usize)>,
     /// Side panes are on screen, and the right one (the deck sets these while drawing).
     pub panes: bool,
     pub docs_beside: bool,
@@ -323,11 +330,12 @@ impl App {
         wire::Launch {
             model: self.model.clone().filter(|_| self.gateway.is_none()),
             skip: self.skip,
-            mcp: control::delegate(cfg, &db.thread, self.depth),
+            mcp: control::delegate(cfg, &self.session, &db.thread, self.depth),
             cwd: self.project.clone(),
             plan: self.lane == Lane::Plan,
             subagent: self.parent.filter(|_| db.history().len() <= 1),
             effort: self.effort.clone(),
+            session: self.session.clone(),
         }
     }
     pub fn meta(&self) -> Meta {
@@ -1086,6 +1094,10 @@ impl App {
                 self.window = Some(Action::Project);
                 Ok(())
             }
+            Pick::Session(name) => {
+                self.switch = Some(name);
+                Ok(())
+            }
             Pick::NewAgent(h) => {
                 self.agents.add(h)?;
                 self.mode = Mode::Agents;
@@ -1142,7 +1154,7 @@ impl App {
             Suspend::Editor => {
                 let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?)
                     .join("koyori");
-                let path = dir.join(format!("{}-{}.md", session_name(), engine::id()));
+                let path = dir.join(format!("{}-{}.md", self.session, engine::id()));
                 std::fs::write(&path, self.draft.text())?;
                 let editor = env::var("VISUAL")
                     .or_else(|_| env::var("EDITOR"))
@@ -1212,6 +1224,10 @@ impl App {
             }
             Project => {
                 self.menu = Menu::projects(db, &self.project);
+                self.overlay(Mode::Menu)
+            }
+            Sessions => {
+                self.menu = Menu::sessions(&db.sessions()?, &self.sessions);
                 self.overlay(Mode::Menu)
             }
             Permissions => {
@@ -1421,7 +1437,7 @@ impl App {
                 }
             }
             Quit => {
-                if db.live() || self.other_running > 0 {
+                if db.live() || self.other_running > 0 || self.sessions.iter().any(|s| s.1 > 0) {
                     self.ask(Ask::Quit)
                 } else {
                     self.exit = true
