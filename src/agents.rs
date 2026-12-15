@@ -74,6 +74,7 @@ impl App {
             return Ok(());
         }
         let mut changed = true;
+        let mut follow = false;
         match k.code {
             Esc | Char('q') => {
                 self.mode = s.back;
@@ -107,6 +108,15 @@ impl App {
                     Some(true) => Some(false),
                     Some(false) => None,
                 };
+            }
+            Char(c @ ('e' | 'E')) if n > 0 => {
+                let a = &mut s.agents[s.selected];
+                a.effort = wire::next_effort(a.effort.as_deref(), c == 'E');
+                // The thread running this agent follows.
+                if self.agent == a.name {
+                    self.effort = a.effort.clone();
+                    follow = true;
+                }
             }
             Char('d' | 'x') if n > 0 => {
                 let gone = s.agents.remove(s.selected);
@@ -178,6 +188,10 @@ impl App {
         }
         if changed {
             s.save()?;
+            self.reload = true;
+        }
+        if follow {
+            self.save_meta(db)?;
         }
         Ok(())
     }
@@ -188,6 +202,7 @@ impl App {
         self.select_route(a.provider(), g, a.model.clone(), cfg, db)?;
         if self.carry.is_none() {
             self.agent = a.name.clone();
+            self.effort = a.effort.clone();
             self.refresh_skip(cfg);
             self.save_meta(db)?;
             self.notice = format!("Using {} · {}", a.name, a.label());
@@ -275,7 +290,16 @@ impl App {
                         .bold(),
                 ),
                 Span::styled(
-                    format!("{:<34} ", ui::fit(&a.label(), 34)),
+                    format!(
+                        "{:<34} ",
+                        ui::fit(
+                            &match &a.effort {
+                                Some(e) => format!("{} · {e}", a.label()),
+                                None => a.label(),
+                            },
+                            34
+                        )
+                    ),
                     Style::default().fg(p[if a.enabled { 4 } else { 3 }]).bg(bg),
                 ),
                 Span::styled(state, Style::default().fg(p[state_color]).bg(bg)),
@@ -345,8 +369,7 @@ impl App {
                 false,
             ),
         );
-        let keys =
-            "j/k select  J/K move  space on/off  m model  s skip  a add  d remove  enter use here";
+        let keys = "j/k select  J/K move  space on/off  m model  e effort  s skip  a add  d remove  enter use here";
         if keys.width() <= usize::from(inner.width) {
             line(f, base + 4, ui::hint(keys, p, Some(p[1])));
         } else {
@@ -358,7 +381,11 @@ impl App {
             line(
                 f,
                 base + 4,
-                ui::hint("s skip  a add  d remove  enter use here", p, Some(p[1])),
+                ui::hint(
+                    "e effort  s skip  a add  d remove  enter use here",
+                    p,
+                    Some(p[1]),
+                ),
             );
         }
     }

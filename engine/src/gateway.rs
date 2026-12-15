@@ -53,6 +53,10 @@ fn identifier(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:+".contains(&b))
 }
+/// A model ID: an identifier, or OpenRouter's `~vendor/model-latest` aliases.
+pub fn model_id(s: &str) -> bool {
+    identifier(s.strip_prefix('~').unwrap_or(s))
+}
 fn path_ok(s: &str) -> bool {
     s.split('/').all(|p| {
         !matches!(p, "" | "." | "..")
@@ -137,7 +141,7 @@ impl Route {
         );
         for (id, m) in &self.models {
             ensure!(
-                identifier(id)
+                model_id(id)
                     && m.context != Some(0)
                     && m.output != Some(0)
                     && !matches!((m.context,m.output),(Some(c),Some(o)) if c<o),

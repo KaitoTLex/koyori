@@ -22,7 +22,7 @@ fn read(path: &Path) -> Option<(bool, Value)> {
     let models: BTreeMap<String, Model> = serde_json::from_slice(&data).ok()?;
     models
         .keys()
-        .all(|id| identifier(id))
+        .all(|id| model_id(id))
         .then(|| (age.as_secs() < 900, json!(models)))
 }
 impl Route {

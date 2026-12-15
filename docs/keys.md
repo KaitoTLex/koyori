@@ -51,6 +51,7 @@ The prompt has focus at start (control `status` reports mode `Insert`). Printabl
 | Ctrl-K · Ctrl-U | delete to line end (at the end, join the next line) · to line start |
 | PageUp PageDown | scroll the transcript one page |
 | Ctrl-P | command palette |
+| Ctrl-T · Ctrl-Alt-T | next · previous [effort](#effort): the CLI's default, `low`, `medium`, `high`, `xhigh`, `max`, around (from Edit when [inside Vim](#inside-vim-or-neovim)) |
 | Ctrl-X | leader |
 | Ctrl-C | interrupt a running turn and its subagents; else clear the prompt (↑ restores it); else "Press Ctrl-C again to quit", and a second press right after it (within 2 s, no other key between) quits (or asks, if other threads are running) |
 | Esc | hide the `/` popup if shown; else reading mode |
@@ -61,9 +62,9 @@ Pasted, recalled, editor-returned and recovered text is never run as a command, 
 
 A prompt that is a single `/word` (no spaces) shows matching commands, prefix matches first, then names containing the text. Enter runs the highlighted command, Tab completes it, ↑/↓ or Ctrl-P/Ctrl-N move (wrapping) and Esc hides the popup for that exact text. Enter on any `/name` runs that action even without a popup: registry names (`/toggle-docs`, `/harness`, `/new-thread`, `/next-lane`, `/pane-left`, `/projects`) and aliases (`/models`, `/exit`, `/prev`, `/spawn`) work too. An unknown name stays in the prompt with an error.
 
-`/new` `/model` `/agents` `/subagent` `/build` `/plan` `/docs` `/permissions` `/clear` `/project` `/sidebar` `/connect` `/editor` `/interrupt` `/review` `/inbox` `/todos` `/activity` `/files` `/diff` `/terminal` `/dequeue` `/handoff` `/vsplit` `/split` `/next` `/previous` `/worktrees` `/worktree` `/recover` `/trust` `/help` `/quit`
+`/new` `/model` `/effort` `/agents` `/subagent` `/build` `/plan` `/docs` `/permissions` `/clear` `/nuke` `/project` `/sidebar` `/connect` `/editor` `/interrupt` `/review` `/inbox` `/todos` `/activity` `/files` `/diff` `/terminal` `/dequeue` `/handoff` `/vsplit` `/split` `/next` `/previous` `/worktrees` `/worktree` `/recover` `/trust` `/help` `/quit`
 
-`/agents` opens the [Agents screen](#agents-screen) and `/subagent` the dispatch picker. `/build`, `/plan` and `/docs` switch [lanes](#lanes); `/docs` toggles between Docs and Build. `/permissions` turns permission prompts off for this thread after a `y`/`n` question, or back on without one. `/clear` removes finished and failed notices from the inbox of every open project; gates and proposals stay. `/project` opens the [project menu](#menus-forms-and-confirmations), `/sidebar` shows or hides the [side panes](#side-panes), and `/worktrees` (registry name `projects`) is the former Projects panel: sessions and Git worktrees of this checkout.
+`/agents` opens the [Agents screen](#agents-screen) and `/subagent` the dispatch picker. `/build`, `/plan` and `/docs` switch [lanes](#lanes); `/docs` toggles between Docs and Build. `/permissions` turns permission prompts off for this thread after a `y`/`n` question, or back on without one. `/effort` opens the [effort](#effort) list. `/clear` removes finished and failed notices from the inbox of every open project; gates and proposals stay. `/nuke` clears the whole left pane, as [`X`](#side-panes) there. `/project` opens the [project menu](#menus-forms-and-confirmations), `/sidebar` shows or hides the [side panes](#side-panes), and `/worktrees` (registry name `projects`) is the former Projects panel: sessions and Git worktrees of this checkout.
 
 ### Agent dispatch
 
@@ -90,6 +91,7 @@ Esc from the prompt (status mode `Normal`, footer `NORMAL`). Printable keys neve
 | `i` `a` `o`, Enter | back to the prompt with the caret where it was (with `vim = true`, `a` and `o` act as in Vim) |
 | `:` | command line: an action name, `discard`, `hide` or `open FILE:LINE`; Tab completes, Enter runs, Esc or Ctrl-C cancels |
 | Tab · Shift-Tab | next · previous [lane](#lanes), staying in reading mode |
+| Ctrl-T · Ctrl-Alt-T | next · previous [effort](#effort) |
 | Space, Ctrl-X | leader |
 | `gt` `gT` | next, previous thread |
 | Ctrl-W `h` `j` `k` `l` | focus the split neighbour |
@@ -141,6 +143,7 @@ Ctrl-X in the prompt, as opencode's leader; Space while reading, where Ctrl-X wo
 | `e` | edit the prompt in `$EDITOR` | `i` | inbox |
 | `p` | command palette | `o` | todos |
 | `d` | Docs lane on or off | `a` | activity |
+| `X` | clear the left pane (asks first) | | |
 | `w` `n` / `t` / `T` | new, next, previous thread | `w` `h j k l`, `v s`, `c`, `=` | as Ctrl-W |
 
 In the conversation, leader `k` goes to reading mode and leader `j` to the prompt; in a side pane they move within it. Leader `x` stops the thread's turn and every subagent below it, queued ones included.
@@ -155,7 +158,7 @@ From 118 columns the left pane (32 columns) sits beside the conversation; from 1
 
 Leader `h` focuses the left pane and leader `l` the right one; leader `l` from the left pane, or `h` from the right one, returns to the conversation. A focused pane takes plain keys; the leader, Ctrl-P and other modified keys work as usual. Focus returns to the prompt or to reading mode, whichever it came from.
 
-**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number. Then every thread of the session, grouped by project, as a tree with subagents under the thread that started them. Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
+**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number. Then **Recents** with its count: every thread of the session, grouped by project, as a tree with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
 
 | Key | Action |
 |---|---|
@@ -165,10 +168,11 @@ Leader `h` focuses the left pane and leader `l` the right one; leader `l` from t
 | `p` | paste a finished subagent's result into its parent's prompt, which must be empty |
 | `x` | stop the thread and its subagents |
 | `d` | dismiss a finished or failed notice; approvals, gates and proposals need an answer |
+| `X` | clear the whole pane, after `y`/`n`: finished and failed notices leave every open project's inbox, and every finished thread is archived (it leaves Recents and is not restored, its number is free again, its history stays in the database). The open thread stays, and so does every thread that is running, queued, waiting on an approval or gate, or holding a draft, with its parents; threads bound to a Neovim session are skipped. Leader `X` and `/nuke` do the same from anywhere |
 | Esc, `l`, →, `q` | back to the conversation |
 | leader `k` · `j` | jump to the inbox · the first thread |
 
-**Right pane.** The open thread: title, number and project; lane, harness and model (`MODEL via ROUTE` for a gateway); `@agent` with its boot slot and its parent thread; "⚠ skipping permission prompts" when prompts are skipped outside Plan. Then foldable sections: Context (tokens and % of the model's window, in/out/cached tokens, $ spent where the CLI reports it, tok/s), Agents (this thread's family of subagents, plus the harness's own subagents such as Claude's Task calls, shown but not steerable), Running (every running, queued or waiting thread with its model and speed), Todo (the agent's plan) and Docs (the latest entry, outside the Docs lane).
+**Right pane.** The open thread: title, number and project; lane, harness and model (`MODEL via ROUTE` for a gateway); its [effort](#effort); `@agent` with its boot slot and its parent thread; "⚠ skipping permission prompts" when prompts are skipped outside Plan. Then foldable sections: Context (tokens and % of the model's window, in/out/cached tokens, $ spent where the CLI reports it, tok/s), Agents (this thread's family of subagents, plus the harness's own subagents such as Claude's Task calls, shown but not steerable), Running (every running, queued or waiting thread with its model and speed), Todo (the agent's plan) and Docs (the latest entry, outside the Docs lane). The last row is `koyori vVERSION`, right-aligned; above it, when the sections leave room and the thread is not on its home screen, Koyori in pink braille dots.
 
 | Key | Action |
 |---|---|
@@ -187,6 +191,7 @@ Leader `h` focuses the left pane and leader `l` the right one; leader `l` from t
 | Space | turn it on or off |
 | `m`, `l`, → | pick its model: the model menu, applied to this agent |
 | `s` | its own permission setting: inherit → skip → ask → inherit |
+| `e` · `E` | its effort: default → low → medium → high → xhigh → max → default, or back; the thread running this agent follows |
 | `a`, `n` | add an agent: pick a harness |
 | `d`, `x` | remove it |
 | `+`, `=` · `-` | one more · one fewer subagent at once (1–8) |
@@ -197,6 +202,12 @@ Leader `h` focuses the left pane and leader `l` the right one; leader `l` from t
 
 Every change is written at once to `$XDG_CONFIG_HOME/koyori/agents.toml` (validated, then renamed into place), together with `dangerously_skip_permissions`, `max_subagents` and `delegate`. Moving the selection writes nothing.
 
+## Effort
+
+Each thread has a reasoning effort, saved with it: the CLI's default (none set), `low`, `medium`, `high`, `xhigh` or `max`. Ctrl-T steps forward and Ctrl-Alt-T back, in the prompt and while reading; `/effort` (`:effort`) lists the levels with the current one marked. A notice confirms the change; while a turn runs it applies from the next one. The level shows after the model under the prompt and in the right pane, and the route line of each turn ends with `· LEVEL effort`, which the turn's footer shows.
+
+Claude Code receives `--effort LEVEL`. Codex receives the turn's `effort`: koyori reads `model/list` for the levels the thread's model supports and sends the nearest (`max` becomes `xhigh` for a model it can't find). Antigravity receives `session/set_config_option` on the session's `thought_level` option with the nearest offered value. A level that isn't offered as such starts the answer with a note saying what was used instead. Fake ignores the setting. New threads keep the current thread's effort; threads and subagents started on a roster agent take the agent's `effort`.
+
 ## Menus, forms and confirmations
 
 - List menus: the palette (Ctrl-P), the model menu (leader `m`, `/model`, `:harness`), the connect menu (leader `c`, `/connect`), the project menu (leader `P`, `/project`), the dispatch picker (leader `@`, `/subagent`), a gateway's catalog and the harness list of a new agent. Type to filter (fuzzy; names that start with the text first, then names containing it, then the rest; section titles hide while filtering), ↑/↓, Tab/Shift-Tab, Ctrl-P/Ctrl-N or Ctrl-K/Ctrl-J move, PageUp/PageDown jump eight rows, Home/End, Enter chooses, Backspace and Ctrl-U edit the filter, Esc or Ctrl-C closes.
@@ -205,17 +216,37 @@ Every change is written at once to `$XDG_CONFIG_HOME/koyori/agents.toml` (valida
 - Project menu: projects with threads in this database, most recently active first. Enter on another project focuses its newest open thread, or opens a new thread there. Typing a path that starts with `/` or `~` adds **Open PATH**. **Sessions and worktrees** opens `/worktrees`.
 - Dispatch picker: `@any` and the roster with each agent's slot or problem. Enter puts `@NAME ` in the prompt; type the task and press Enter.
 - Connect form: one field per step. Enter confirms a required field and saves after the last one, Shift-Tab or ↑ goes back, Ctrl-U clears the field, Esc or Ctrl-C cancels. Secrets show as dots; paste works.
-- Confirmations (quit, trust, install, skipping permission prompts): `y` confirms; `n` or Esc cancels, and so do focus loss and resize. Other keys, Enter included, do nothing.
+- Effort list (`/effort`): the CLI's default and the five levels, the current one marked; Enter sets it for this thread.
+- Confirmations (quit, trust, install, skipping permission prompts, clearing the left pane): `y` confirms; `n` or Esc cancels, and so do focus loss and resize. Other keys, Enter included, do nothing.
 - Panels keep their single-letter keys (README [project controls](../README.md#project-controls)): Files (`@` puts the selected path in the prompt as literal text), Terminal (Ctrl-] then `.` leaves capture), Todos/Inbox/Activity, Diff (`1`–`4` scope, `[` `]` hunks), `/worktrees` (`j`/`k`) and the review card (`j`/`k`, `A`/`X`, then `y`/`n`). Docs is a [lane](#lanes), not a panel.
 
 ## Vim editing (opt-in)
 
-`vim = true` adds a bounded Vim editor for the prompt, owned by koyori (`src/vim.rs`), not a nested Neovim. Ctrl-X v (Space v while reading) enters Edit, Vim Normal on the draft. Esc from Insert or plain Edit returns to reading mode; Esc in Visual or with a pending operator returns to Edit. Enter sends only from Insert; Ctrl-X ss sends and Ctrl-X sn inserts a newline from Insert, Edit or Visual (not while an operator is pending).
+`vim = true` adds a bounded Vim editor for the prompt, owned by koyori (`src/vim.rs`), not a nested Neovim. It is the default inside Vim or Neovim ([below](#inside-vim-or-neovim)); `vim = false` turns it off there too. Esc from Insert enters Edit, Vim Normal on the draft, and Esc from plain Edit returns to reading mode (changed 2026-12-14: Esc from Insert used to return to reading mode directly); Ctrl-X v (Space v while reading) also enters Edit. Esc in Visual or with a pending operator returns to Edit. Keys Vim's Normal mode leaves unused keep koyori's meaning in Edit: Tab and Shift-Tab switch lanes, Ctrl-T steps the effort, Ctrl-P opens the palette. Enter sends only from Insert; Ctrl-X ss sends and Ctrl-X sn inserts a newline from Insert, Edit or Visual (not while an operator is pending).
 
 - Motions `h j k l 0 ^ $ w W b B e E gg G f F t T ; ,` with counts (operator and motion counts multiply), Ctrl-D/Ctrl-U, `zz`, literal search `/ ? n N`.
 - `d c y` with a motion or a text object (`iw aw iW aW i" a" i' a' i( a( i[ a[ i{ a{`), `dd cc yy D C Y x X r p P`, `u` and Ctrl-R undo/redo, `.` repeat, `i a I A o O`, `v`/`V` Visual with `o` to swap ends and `d c y x`.
 - Registers: unnamed, `0`–`9`, `-`, `a`–`z` (append with `A`–`Z`) and `_`. The system register `+` reports the clipboard as unavailable and keeps the local copy. In Insert, Ctrl-R then a register name inserts it.
+- `:` opens koyori's command line (actions such as `:model`, `:q`, `:discard`), not Vim's Ex.
 - No block Visual, macros, Ex commands or regex search. M0 evaluated edtui and kept the editor in koyori;[25][26] its plan to replay edits against `nvim --headless` as an oracle was not implemented, and `tests/composer.py` checks fixed sequences instead.
+
+### Inside Vim or Neovim
+
+Detected from `$NVIM` (a Neovim terminal, also set for the embedded profile) or `$VIM_TERMINAL` (Vim's `:terminal`). With Vim editing on, the default there, koyori keeps its keys out of Vim's way (`App::vim_profile`):
+
+| Where | Key | Inside Vim |
+|---|---|---|
+| Insert | Esc, Ctrl-C | Edit (Normal on the prompt); Ctrl-C stops a running turn first. Never clears the draft |
+| Insert | Ctrl-W Ctrl-U Ctrl-H Ctrl-R Ctrl-J | as in Vim: erase word, erase to line start, backspace, insert register, newline |
+| Insert | Enter · Space · Tab | send · always a space · next lane |
+| Insert | Ctrl-A Ctrl-E Ctrl-B Ctrl-F Ctrl-K Ctrl-D, Alt-B Alt-F Alt-D | nothing (readline moves are not Vim's) |
+| Insert | Ctrl-T · Ctrl-P · Ctrl-X | nothing (Vim's indent, completion and completion-mode keys); Ctrl-P/Ctrl-N still move in the `/` and `@` popups |
+| Edit | Space | leader, as reading mode's |
+| Edit | Esc | reading mode |
+| Edit, reading | Ctrl-C | stops a running turn, else "Type :q and press Enter to quit koyori"; never quits |
+| Edit, reading | `:q` `:q!` `:qa` `:qa!` | quit (asks while a turn runs) |
+
+The footer and `?` help show these keys instead of the usual ones. The Neovim plugin maps `<Esc>` to itself in koyori's terminal buffer, so a global terminal `<Esc>` mapping does not swallow it; Ctrl-\ Ctrl-N leaves Terminal mode. In Vim's own `:terminal`, Ctrl-W is Vim's window key: use the leader `w` chords instead.
 
 ## Configuration: `[keys]`
 

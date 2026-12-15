@@ -394,7 +394,8 @@ pub fn draw_in(
     }
 
     // The conversation: transcript, one prompt box, one footer row.
-    let leader = if a.spaced {
+    let vimish = a.vim_profile();
+    let leader = if a.spaced || vimish {
         "space"
     } else if a.mode == Mode::Draft {
         "ctrl+x"
@@ -418,9 +419,14 @@ pub fn draw_in(
     let box_h = count as u16 + 3;
     let docked = h - 1 - box_h;
     let empty = history.is_empty() && a.mode != Mode::Help && lane != input::Lane::Docs;
-    // An empty thread centers the prompt under the name, as opencode's home does.
+    // An empty thread centers Koyori, the name and the prompt, as opencode's home does.
+    let art = empty
+        .then(|| art::fit(width.saturating_sub(2), h.saturating_sub(box_h + 8)))
+        .flatten();
+    let art_h = art.as_ref().map_or(0, |a| a.len() as u16 + 1);
     let y = if empty {
-        ((h - box_h) / 2 + 2).min(docked)
+        let group = art_h + 5 + box_h;
+        ((h - 1).saturating_sub(group) / 2 + art_h + 5).min(docked)
     } else {
         docked
     };
@@ -469,7 +475,7 @@ pub fn draw_in(
     let room = usize::from((y - 1).saturating_sub(top));
     a.page = room;
     if a.mode == Mode::Help {
-        let lines = help(c, leader, width, &colors);
+        let lines = help(c, leader, width, vimish, &colors);
         for (i, line) in lines.into_iter().take(room).enumerate() {
             f.render_widget(line, rect(top + i as u16));
         }
@@ -510,6 +516,15 @@ pub fn draw_in(
             (p, Some(path)) => format!("{} · {}", p.label(), harness::short(&path)),
             (p, None) => format!("{} isn't installed · /connect", p.label()),
         };
+        if let Some(rows) = art.filter(|_| y >= art_h + 6) {
+            let left = x + width.saturating_sub(art::width(&rows)) / 2;
+            for (i, row) in rows.iter().enumerate() {
+                f.render_widget(
+                    Span::styled(*row, style(theme::PRIMARY)),
+                    Rect::new(left, area.y + y - 5 - art_h + i as u16, width, 1),
+                );
+            }
+        }
         if y >= 6 {
             f.render_widget(
                 Line::from(vec![
@@ -525,10 +540,18 @@ pub fn draw_in(
             );
             f.render_widget(
                 hint(
-                    if width < 64 {
+                    if vimish {
+                        if width < 64 {
+                            "esc normal  tab lanes"
+                        } else {
+                            "esc then space menu  tab build/plan/docs  @agent dispatch"
+                        }
+                    } else if width < 64 {
                         "tab lanes  ctrl+p commands"
-                    } else {
+                    } else if width < 80 {
                         "tab build/plan/docs  @agent dispatch  ctrl+p commands"
+                    } else {
+                        "tab build/plan/docs  ctrl+t effort  @agent dispatch  ctrl+p commands"
                     },
                     &colors,
                     None,
@@ -597,6 +620,7 @@ pub fn draw_in(
         Provider::Claude => "Claude Code",
         Provider::Agy => "Antigravity",
         Provider::Codex => "Codex",
+        Provider::Dsh => "DeepSeek Harness",
         Provider::Fake => "Fake",
     };
     let model = match (a.route, &a.gateway) {
@@ -609,6 +633,12 @@ pub fn draw_in(
         Span::styled(format!("  {name}"), style(5).bg(tone(1))),
         Span::styled(format!(" · {model}"), hint_style.bg(tone(1))),
     ];
+    if let Some(e) = &a.effort {
+        info.push(Span::styled(
+            format!(" · {e}"),
+            style(theme::SECONDARY).bold().bg(tone(1)),
+        ));
+    }
     if a.skip && lane != input::Lane::Plan {
         info.push(Span::styled("  ⚠ no prompts", style(9).bg(tone(1))));
     }
@@ -697,11 +727,19 @@ pub fn draw_in(
         Mode::Help => "any key closes".to_owned(),
         Mode::Normal if width < 60 => "i type  space menu".to_owned(),
         Mode::Normal if lane == input::Lane::Docs => "1-4 pages  i ask  tab build".to_owned(),
+        Mode::Normal if vimish => "i type  space menu  :q quit".to_owned(),
         Mode::Normal => "i type  space menu  ctrl+p commands".to_owned(),
-        Mode::Draft if a.draft.mode() != vim::Mode::Insert => "i type  esc back".to_owned(),
+        Mode::Draft if a.draft.mode() != vim::Mode::Insert && vimish => {
+            "i insert  space menu  esc transcript".to_owned()
+        }
+        Mode::Draft if a.draft.mode() != vim::Mode::Insert => "i insert  esc transcript".to_owned(),
+        Mode::Draft if live && vimish => "enter queues  esc normal".to_owned(),
         Mode::Draft if live => "enter queues".to_owned(),
+        Mode::Draft if vimish && width < 70 => format!("esc normal  tab {next}"),
+        Mode::Draft if vimish => format!("esc normal  tab {next}  enter send"),
         Mode::Draft if width < 70 => format!("tab {next}  ctrl+p commands"),
-        Mode::Draft => format!("tab {next}  ctrl+x menu  ctrl+p commands"),
+        Mode::Draft if width < 96 => format!("tab {next}  ctrl+x menu  ctrl+p commands"),
+        Mode::Draft => format!("tab {next}  ctrl+t effort  ctrl+x menu  ctrl+p commands"),
         _ => String::new(),
     };
     split(
@@ -838,7 +876,7 @@ fn whichkey(
     }
     // The leader menu lists the most used first; small screens cut the rest.
     if a.pending == " " {
-        const ORDER: &str = "nmA@hljkbdpcrxioafgtePw?q";
+        const ORDER: &str = "nmA@hljkbdpcrxioafgtePXw?q";
         next.sort_by_key(|(k, _)| ORDER.find(k.as_str()).unwrap_or(ORDER.len()));
     }
     let cols = if area.width >= 72 { 2 } else { 1 };
@@ -931,6 +969,29 @@ fn confirm(f: &mut Frame, a: &App, area: Rect, live: bool, p: &theme::Palette) {
                 "y install  n cancel",
             )
         }
+        input::Ask::Nuke {
+            threads,
+            inbox,
+            kept,
+        } => (
+            "Clear the left pane?".into(),
+            vec![
+                format!(
+                    "Archives {threads} finished thread{} and clears {inbox} inbox notice{}.",
+                    if threads == 1 { "" } else { "s" },
+                    if inbox == 1 { "" } else { "s" }
+                ),
+                if kept > 0 {
+                    format!(
+                        "Keeps this thread and {kept} that are running, wait for you or hold a draft."
+                    )
+                } else {
+                    "Keeps this thread.".into()
+                },
+                "Archived threads leave the list; their history stays in the database.".into(),
+            ],
+            "y clear  n keep",
+        ),
         input::Ask::Skip => (
             "Skip permission prompts?".into(),
             vec![
@@ -1139,7 +1200,13 @@ fn draw_form(f: &mut Frame, form: &menu::Form, notice: &str, area: Rect, p: &the
         );
     }
 }
-fn help(c: &config::Config, leader: &str, width: u16, p: &theme::Palette) -> Vec<Line<'static>> {
+fn help(
+    c: &config::Config,
+    leader: &str,
+    width: u16,
+    vimish: bool,
+    p: &theme::Palette,
+) -> Vec<Line<'static>> {
     let two = width >= 90;
     let col = if two {
         usize::from(width) / 2
@@ -1154,19 +1221,39 @@ fn help(c: &config::Config, leader: &str, width: u16, p: &theme::Palette) -> Vec
     };
     let text = |t: &str| Span::styled(fit(t, col.saturating_sub(19)), Style::default().fg(p[5]));
     let head = |t: &str| Line::styled(t.to_owned(), Style::default().fg(p[theme::PRIMARY]).bold());
-    let mut prompt = vec![head("Prompt")];
-    for (k, t) in [
-        ("enter", "send (queues while working)"),
-        ("shift+enter", "newline (also ctrl+j, alt+enter)"),
-        ("↑ ↓", "prompt history"),
-        ("ctrl+c", "stop the turn · clear · twice to quit"),
-        ("ctrl+p", "commands"),
-        ("/", "commands, e.g. /model /agents"),
-        ("ctrl+x …", "menu, see below"),
-        ("pgup pgdn", "scroll"),
-        ("ctrl+a e k u w", "line start/end, kill, word"),
-        ("esc", "reading mode"),
-    ] {
+    let mut prompt = vec![head(if vimish {
+        "Prompt, inside Vim"
+    } else {
+        "Prompt"
+    })];
+    let keys: &[(&str, &str)] = if vimish {
+        &[
+            ("enter", "send (queues while working)"),
+            ("ctrl+j", "newline (also shift+enter)"),
+            ("esc", "normal on the prompt, again: read"),
+            ("i a o", "insert again"),
+            ("space …", "menu from normal, see below"),
+            ("ctrl+c", "stop the turn · else leave insert"),
+            ("ctrl+w u h r", "as in Vim's insert"),
+            ("/", "commands, e.g. /model /effort"),
+            ("ctrl+t ctrl+p", "effort · commands (normal)"),
+            (":q", "quit"),
+        ]
+    } else {
+        &[
+            ("enter", "send (queues while working)"),
+            ("shift+enter", "newline (also ctrl+j, alt+enter)"),
+            ("↑ ↓", "prompt history"),
+            ("ctrl+c", "stop the turn · clear · twice to quit"),
+            ("ctrl+p  /", "commands, e.g. /model /effort"),
+            ("ctrl+t", "effort: default, low … max"),
+            ("ctrl+x …", "menu, see below"),
+            ("pgup pgdn", "scroll"),
+            ("ctrl+a e k u w", "line start/end, kill, word"),
+            ("esc", "reading mode"),
+        ]
+    };
+    for (k, t) in keys {
         prompt.push(Line::from(vec![key(k), text(t)]));
     }
     let mut reading = vec![head("Reading (after esc)")];
@@ -1192,7 +1279,11 @@ fn help(c: &config::Config, leader: &str, width: u16, p: &theme::Palette) -> Vec
     ] {
         agents.push(Line::from(vec![key(k), text(t)]));
     }
-    let mut menu = vec![head("Menu: ctrl+x in the prompt, space while reading")];
+    let mut menu = vec![head(if vimish {
+        "Menu: space from normal or while reading"
+    } else {
+        "Menu: ctrl+x in the prompt, space while reading"
+    })];
     for (k, a) in c
         .keys
         .iter()

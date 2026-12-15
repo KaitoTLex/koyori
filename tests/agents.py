@@ -137,8 +137,7 @@ def subagents(home):
         w(b'', '#1.1', '#1.2', 'finished')
         print('PASS @agent dispatch, max_subagents queue, fallback past a missing harness')
         w(b'\x18h', mode='Normal')
-        w(b'p', 'Result from #', test=lambda s: s['draft_bytes'] > 20)
-        w(b'\x1b', mode='Insert')
+        w(b'p', 'Result from #', mode='Insert', test=lambda s: s['draft_bytes'] > 20)
         w(b'\x03', draft_bytes=0)
         w(test=lambda s: s['inbox'] >= 2)
         w(b'/clear\r', 'Cleared', inbox=0)
@@ -160,6 +159,26 @@ def subagents(home):
         w(b'@helper later\r', 'is off', test=lambda s: len(s['background']) == 4)
         w(b'\x03', draft_bytes=0)
         print('PASS Agents screen reorders and toggles, saved to agents.toml; a disabled agent is refused')
+        # e steps an agent's effort; the thread running it follows and its subagents start with it.
+        roster = home/'CONFIG_HOME/koyori/agents.toml'
+        w(b'\x18A', mode='Agents')
+        w(b'j')
+        w(b'e', effort='low', test=lambda s: 'effort = "low"' in roster.read_text())
+        w(b'E', effort=None, test=lambda s: 'effort' not in roster.read_text())
+        w(b'k')
+        w(b' eee', test=lambda s: 'effort = "high"' in roster.read_text() and 'enabled = false' not in roster.read_text())
+        w(b'\x1b', mode='Insert', effort=None)
+        w(b'\x14\x14', 'Effort: medium', effort='medium')
+        w(b'@helper think hard\r', test=lambda s: len(s['background']) == 5 and s['background'][-1]['effort'] == 'high' and s['background'][-1]['job'] == 'done', t=12)
+        w(b'\x14\x14\x14\x14', 'the CLI', effort=None)
+        print('PASS effort: e in the Agents screen, the thread follows, a subagent starts with its agent\'s, ctrl+t cycles')
+        # X in the left pane clears it: finished threads are archived, this one stays.
+        w(b'\x18h', mode='Normal')
+        w(b'X', 'Clear the left pane?', mode='Confirm', test=lambda s: s['ask'].startswith('Nuke { threads: 5'))
+        w(b'y', 'Archived 5 threads', mode='Normal', background=[], inbox=0)
+        w(b'\x1b', mode='Insert')
+        w(b'\x18X', 'Nothing to clear', mode='Insert')
+        print('PASS clearing the left pane archives finished threads and empties the inbox')
         other = home/'other'
         other.mkdir()
         w(b'\x18P', mode='Projects')
@@ -168,7 +187,8 @@ def subagents(home):
         w(b'hi there\r', last='completed')
     with launch(home) as (w, rpc):
         s = w(test=lambda s: any(b['project'] == str(home/'other') for b in s['background']))
-        print('PASS a thread in another project, restored on restart')
+        assert len(s['background']) == 1, s['background']
+        print('PASS a thread in another project, restored on restart; archived threads stay gone')
 
 
 def delegate(home):

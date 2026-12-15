@@ -45,17 +45,23 @@ with tempfile.TemporaryDirectory() as d:
                 if e: return e
                 time.sleep(.01)
             raise AssertionError(keys)
-        e=event(b'\x18e')
+        # With $NVIM koyori keeps to Vim's keys: Esc to Normal on the prompt,
+        # then Space e (Ctrl-X is Vim's in Insert). Separate writes, so Esc
+        # and Space never arrive as Alt-Space.
+        def edit_in_parent():
+            os.write(master,b'\x1b');time.sleep(.08)
+            return event(b' e')
+        e=edit_in_parent()
         assert e['text']=='/quit\n:send'
         assert not op('save',id='bogus',text='oops')['ok']
-        os.write(master,b'a');time.sleep(.08)
+        os.write(master,b'ax');time.sleep(.08)
         assert not op('save',id=e['id'],text='oops')['ok']
-        e=event(b'\x18e')
+        e=edit_in_parent()
         assert op('save',id=e['id'],text='edited')['ok']
         assert not op('save',id=e['id'],text='replay')['ok']
         assert rpc('status')['result']['draft_bytes']==6
-        e=event(b'\x18e')
-        os.write(master,b'x\x7f')
+        e=edit_in_parent()
+        os.write(master,b'ax\x7f')
         time.sleep(.12)
         assert rpc('status')['result']['draft_bytes']==6
         assert not op('save',id=e['id'],text='obsolete')['ok']

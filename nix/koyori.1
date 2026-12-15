@@ -3,17 +3,23 @@
 koyori \- terminal workspace for coding agents
 .SH SYNOPSIS
 .B koyori
-[\-\-project DIR] [\-\-session NAME] [\-\-harness claude|codex|agy|fake] [\-\-trust\-workspace] [\-\-dangerously\-skip\-permissions] [COMMAND]
+[\-\-project DIR] [\-\-session NAME] [\-\-harness claude|codex|agy|dsh|fake] [\-\-trust\-workspace] [\-\-dangerously\-skip\-permissions] [COMMAND]
 .SH DESCRIPTION
-Drives the agent CLIs you already have: Claude Code, Codex and Antigravity (agy). The agents form a boot order: the first ready one runs the thread koyori starts with, and the ones after it take subagent work. Without an agents list the order is the installed CLIs: Claude Code (configured path, ~/.local/bin, ~/.claude/local, then PATH), then Codex, then Antigravity. With none installed koyori uses the offline fake harness. \-\-harness, KOYORI_HARNESS or the config key harness pick a harness instead. A reopened thread keeps its saved agent, harness and model unless \-\-harness, KOYORI_HARNESS or \-\-route is given.
+Drives the agent CLIs you already have: Claude Code, Codex, Antigravity (agy) and DeepSeek Harness (dsh). The agents form a boot order: the first ready one runs the thread koyori starts with, and the ones after it take subagent work. Without an agents list the order is the installed CLIs: Claude Code (configured path, ~/.local/bin, ~/.claude/local, then PATH), then Codex, then Antigravity, then DeepSeek Harness, so DeepSeek Harness runs new sessions when none of the others is installed. DeepSeek Harness runs as dsh \-\-profile acp and reads DEEPSEEK_API_KEY or a key saved with dsh web. With none installed koyori uses the offline fake harness. \-\-harness, KOYORI_HARNESS or the config key harness pick a harness instead. A reopened thread keeps its saved agent, harness and model unless \-\-harness, KOYORI_HARNESS or \-\-route is given.
 .PP
 Type a prompt and press Enter; Ctrl-J or Alt-Enter adds a newline (Shift-Enter too in terminals with the kitty keyboard protocol). Ctrl-P lists commands, a leading / starts a slash command such as /model, /agents or /connect, and Ctrl-X opens the leader menu, as does Space in an empty prompt; Ctrl-X ? shows every key. Escape switches to reading mode with j, k, gg, G and Space as the leader; i returns to the prompt. Ctrl-C stops a turn and its subagents, clears the prompt, or quits when pressed twice.
 .PP
+Inside a Neovim terminal ($NVIM) or Vim's :terminal ($VIM_TERMINAL) the prompt uses Vim editing unless vim = false: Esc goes to Normal on the prompt and again to reading mode, Insert keeps Vim's Insert keys (the Ctrl-X leader, readline moves, Ctrl-T and Ctrl-P are off there), Space leads from Normal, Ctrl-C leaves Insert and never clears or quits, and :q quits.
+.PP
+The transcript sets the agent's reasoning (a dotted plum bar, a pink diamond, lavender italics), its tool calls (purple tool, light pink target, pink, green or red status) and its answer (the terminal's own color) apart in Koyori's colors.
+.PP
 Tab and Shift-Tab cycle the lanes. Build sends the prompt to the agent. Plan sends it behind a plan note and declines every request to edit files or run commands. Docs shows the Docs pages and sends the prompt to the Docs companion. /build, /plan and /docs switch directly.
+.PP
+Ctrl-T steps the thread's effort through the CLI's default, low, medium, high, xhigh and max (Ctrl-Alt-T back); /effort picks from a list. Claude Code gets \-\-effort; Codex gets the nearest level its model offers; Antigravity the nearest value of its thought_level option. New threads keep the effort of the thread they start from; an agent's effort setting applies to threads that start on it.
 .PP
 A prompt that starts with @agent starts a subagent: a thread of its own under the current one, run by that roster agent. Several @names run the same task on each; @any takes the least busy pool agent; Ctrl-X @ or /subagent opens a picker. At most max_subagents run at once and the rest wait. A failed subagent moves on to the next agent it has not tried. Interrupting a thread stops its subagents.
 .PP
-From 118 columns a left pane lists the inbox and every thread by project, subagents under their parent; from 150 columns a right pane describes the open thread. Ctrl-X h and Ctrl-X l focus them and Ctrl-X b hides them; narrower terminals draw a focused pane over the conversation. /agents (Ctrl-X A) edits the boot order. /project (Ctrl-X P) opens a thread in another folder; files, the terminal and diffs follow the thread on screen. /clear removes finished and failed notices from the inbox; gates and proposals stay. /permissions turns permission prompts off for one thread after a question, or back on.
+From 118 columns a left pane lists the inbox and, under Recents, every thread by project, subagents under their parent; from 150 columns a right pane describes the open thread and ends with koyori's name and version. Ctrl-X h and Ctrl-X l focus them and Ctrl-X b hides them; narrower terminals draw a focused pane over the conversation. X in the left pane (Ctrl-X X, /nuke) asks, then clears the inbox's finished notices and archives every finished thread out of the list; running and waiting threads, drafts and the open thread stay. /agents (Ctrl-X A) edits the boot order. /project (Ctrl-X P) opens a thread in another folder; files, the terminal and diffs follow the thread on screen. /clear removes finished and failed notices from the inbox; gates and proposals stay. /permissions turns permission prompts off for one thread after a question, or back on.
 .SH COMMANDS
 .B harness
 lists the harness CLIs found;
@@ -34,20 +40,20 @@ is the stdio MCP server koyori attaches to its agents; it needs the environment 
 .SH CONFIGURATION
 Besides the gateways, keys, claude and base16 tables, the configuration accepts
 .B harness
-(auto, claude, codex, agy or fake),
+(auto, claude, codex, agy, dsh or fake),
 .B theme
 (koyori, the default, in truecolor, 256 or 16 colors; terminal; wave; lotus),
 .B agents
-(the boot order: [[agents]] tables with name and harness, and optionally model, route, dangerously_skip_permissions and enabled),
+(the boot order: [[agents]] tables with name and harness, and optionally model, route, effort, dangerously_skip_permissions and enabled),
 .B dangerously_skip_permissions
 (default false),
 .B max_subagents
 (subagents running at once, 1 to 8, default 3) and
 .B delegate
-(default true: Claude Code, Codex and Antigravity turns get the koyori MCP server, whose delegate tool starts subagents, up to two levels deep).
+(default true: Claude Code, Codex, Antigravity and DeepSeek Harness turns get the koyori MCP server, whose delegate tool starts subagents, up to two levels deep).
 .SH SECURITY
 No harness CLI is supplied. The first send in a folder asks whether to trust it and remembers a yes; \-\-trust\-workspace trusts for one run without asking. Only trust folders whose CLI settings, hooks and files you trust. \-\-dangerously\-skip\-permissions, like the setting of the same name, lets agents edit files and run commands without asking: Claude Code runs in bypassPermissions mode, Antigravity with \-\-dangerously\-skip\-permissions and Codex with approval policy never and full access. The Plan lane never skips prompts, and a subagent skips them only when its parent does. Git snapshots require \-\-checkpoints and can retain sensitive tracked content.
 .SH ENVIRONMENT
-KOYORI_HARNESS (claude, codex, agy or fake), KOYORI_SESSION, KOYORI_CONFIG (absolute path), NO_COLOR. COLORTERM and COLORFGBG select the color depth and a light or dark palette. koyori sets KOYORI_MCP_SOCKET, KOYORI_MCP_THREAD and KOYORI_MCP_TOKEN for koyori mcp.
+KOYORI_HARNESS (claude, codex, agy, dsh or fake), DEEPSEEK_API_KEY (passed to DeepSeek Harness), KOYORI_SESSION, KOYORI_CONFIG (absolute path), NO_COLOR. COLORTERM and COLORFGBG select the color depth and a light or dark palette. koyori sets KOYORI_MCP_SOCKET, KOYORI_MCP_THREAD and KOYORI_MCP_TOKEN for koyori mcp.
 .SH FILES
 $XDG_CONFIG_HOME/koyori/config.toml, conf.d/*.toml, connections.toml (written by /connect and the model catalog), agents.toml (written by the Agents screen) and override.toml in that order, then $KOYORI_CONFIG. Keep secrets outside the store. Session data, trusted folders (trusted) and /connect API keys (keys/) live under $XDG_STATE_HOME/koyori. Gateway model lists (catalogs/) and model IDs reported by agents (models-HARNESS.json) are cached under $XDG_CACHE_HOME/koyori. The control socket and the MCP config handed to Claude Code (mcp-THREAD.json, mode 0600) are in $XDG_RUNTIME_DIR/koyori.

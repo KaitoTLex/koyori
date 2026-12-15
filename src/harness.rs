@@ -21,7 +21,7 @@ pub struct Known {
     /// koyori can drive it today.
     pub adapter: bool,
 }
-pub const KNOWN: [Known; 4] = [
+pub const KNOWN: [Known; 5] = [
     Known {
         name: "claude",
         label: "Claude Code",
@@ -44,6 +44,14 @@ pub const KNOWN: [Known; 4] = [
         // A user prefix: a global npm prefix is read-only on NixOS.
         install: "npm install --global --prefix \"$HOME/.local\" @openai/codex",
         login: "run `codex login`",
+        extra: &[".npm-global/bin"],
+        adapter: true,
+    },
+    Known {
+        name: "dsh",
+        label: "DeepSeek Harness",
+        install: "npm install --global --prefix \"$HOME/.local\" @deepseek-ai/dsh",
+        login: "set DEEPSEEK_API_KEY, or run `dsh web` once and save a key",
         extra: &[".npm-global/bin"],
         adapter: true,
     },
@@ -178,7 +186,7 @@ pub fn list(cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 pub fn install_cli(cfg: &config::Config, name: &str, yes: bool) -> Result<()> {
-    let k = known(name).context("unknown harness; choose claude, agy, codex or opencode")?;
+    let k = known(name).context("unknown harness; choose claude, agy, codex, dsh or opencode")?;
     if let Some(p) = find(name, configured(cfg, name)) {
         println!("{} is already installed: {}", k.label, p.display());
         if p.canonicalize()?.starts_with("/nix/store") {

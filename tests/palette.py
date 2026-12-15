@@ -87,11 +87,15 @@ def run(home, width, kind):
         if kind == 'editor':
             wait(b'\x1b[200~'+b'x\n'*45+b'end\x1b[201~', draft_bytes=93)
             wait(b'\r', running=True)
+            # With $NVIM set koyori keeps to Vim's keys: Esc to Normal on the
+            # prompt, Esc again to reading; Ctrl-X is Vim's in Insert.
+            wait(b'\x1b', mode='Edit')
             wait(b'\x1b', mode='Normal')
             wait(b' x', last='interrupted')
             wait(b'k', scroll=1)
             wait(b'i\x1b[200~1\n2\n3\n4\nabcdef\x1b[201~', draft_bytes=14, draft_top=1)
-            saved = wait(b'\x18v0vl', mode='Visual')
+            wait(b'\x1b', mode='Edit')
+            saved = wait(b'0vl', mode='Visual')
             keep = {k: saved[k] for k in ('mode', 'anchor', 'caret', 'draft_bytes', 'scroll', 'draft_top')}
             assert keep['scroll'] == 1 and keep['draft_top'] == 1
             result = rpc('palette', **scope, base16=roles)

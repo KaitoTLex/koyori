@@ -87,6 +87,7 @@ pub struct Meta {
     pub task: Option<String>,
     pub job: Job,
     pub tried: Vec<String>,
+    pub effort: Option<String>,
 }
 /// The CLI session key a thread is pinned to for this harness, route and model.
 pub fn session_key(
@@ -104,7 +105,7 @@ pub fn session_key(
             }
             wire::identity(&o, g).ok().map(|k| k.1)
         }
-        Provider::Agy => wire::agy_identity().ok().map(|k| k.1),
+        Provider::Agy | Provider::Dsh => wire::acp_identity(p).ok().map(|k| k.1),
         Provider::Codex => wire::codex_identity().ok().map(|k| k.1),
     }
 }
@@ -116,6 +117,12 @@ pub enum Ask {
     Trust,
     Install(usize),
     Skip,
+    /// Clear the left pane: archive this many threads and inbox notices, keeping some.
+    Nuke {
+        threads: usize,
+        inbox: usize,
+        kept: usize,
+    },
 }
 /// Work that needs the real terminal; the main loop leaves the TUI for it.
 pub enum Suspend {
@@ -167,6 +174,8 @@ pub struct App {
     pub config_error: String,
     pub generation: u64,
     pub embedded: bool,
+    /// Running inside Vim or Neovim (see vim_profile).
+    pub in_vim: bool,
     pub bridge: bridge::Bridge,
     pub pasted: bool,
     pub volatile: bool,
@@ -209,6 +218,9 @@ pub struct App {
     pub agent: String,
     /// Harness model ID for this thread; None keeps the CLI or gateway default.
     pub model: Option<String>,
+    /// Reasoning effort for this thread's turns (one of wire::EFFORTS); None
+    /// leaves it to the CLI. Ctrl-T cycles it; an agent's setting comes with it.
+    pub effort: Option<String>,
     /// Run without permission prompts: the override below, else the agent's
     /// or the global `dangerously_skip_permissions` (see refresh_skip).
     pub skip: bool,
@@ -238,6 +250,10 @@ pub struct App {
     pub spaced: bool,
     /// Highlighted row of the `@` agent popup.
     pub mention: usize,
+    /// The user confirmed clearing the left pane; the deck does it.
+    pub nuke: bool,
+    /// koyori wrote its own config (the Agents screen): reload it before the next key.
+    pub reload: bool,
     /// Side panes are on screen, and the right one (the deck sets these while drawing).
     pub panes: bool,
     pub docs_beside: bool,
@@ -285,9 +301,9 @@ impl App {
                 self.rules.clone(),
                 &launch,
             ),
-            Provider::Agy => {
+            Provider::Agy | Provider::Dsh => {
                 self.options.as_ref().context("trust required")?;
-                wire::Run::start_acp(db, self.rules.clone(), &launch)
+                wire::Run::start_acp(db, self.rules.clone(), &launch, self.route)
             }
             Provider::Codex => {
                 self.options.as_ref().context("trust required")?;
@@ -309,6 +325,7 @@ impl App {
             cwd: self.project.clone(),
             plan: self.lane == Lane::Plan,
             subagent: self.parent.filter(|_| db.history().len() <= 1),
+            effort: self.effort.clone(),
         }
     }
     pub fn meta(&self) -> Meta {
@@ -323,6 +340,7 @@ impl App {
             task: self.task.clone(),
             job: self.job,
             tried: self.tried.clone(),
+            effort: self.effort.clone(),
         }
     }
     pub fn save_meta(&self, db: &mut Store) -> Result<()> {
@@ -346,6 +364,7 @@ impl App {
         self.task = m.task;
         self.job = m.job;
         self.tried = m.tried;
+        self.effort = m.effort.filter(|e| wire::EFFORTS.contains(&e.as_str()));
     }
     /// Load telemetry totals and saved settings for a reopened thread.
     pub fn load(&mut self, db: &Store, cfg: &config::Config) -> Result<()> {
@@ -372,7 +391,25 @@ impl App {
         self.route = a.provider();
         self.gateway = a.gateway(cfg);
         self.model = a.model.clone().filter(|_| a.route.is_none());
+        self.effort = a.effort.clone();
         self.refresh_skip(cfg);
+    }
+    /// Step this thread's effort (Ctrl-T): the CLI default, low … max, around.
+    pub fn cycle_effort(&mut self, back: bool, db: &mut Store) {
+        let next = wire::next_effort(self.effort.as_deref(), back);
+        self.set_effort(next, db);
+    }
+    pub fn set_effort(&mut self, effort: Option<String>, db: &mut Store) {
+        self.effort = effort;
+        self.notice = match (&self.effort, self.route) {
+            (None, _) => "Effort: the CLI's default".into(),
+            (Some(e), Provider::Fake) => format!("Effort: {e} · the Fake harness ignores it"),
+            (Some(e), _) if db.live() => format!("Effort: {e} from the next turn"),
+            (Some(e), _) => format!("Effort: {e}"),
+        };
+        if let Err(e) = self.save_meta(db) {
+            self.notice = e.to_string();
+        }
     }
     /// Whether turns skip permission prompts: this thread's override, else its
     /// agent's setting, else the global one (which --dangerously-skip-permissions sets).
@@ -591,6 +628,16 @@ impl App {
         let result = self.draft.key(key);
         self.handle(result);
     }
+    /// Inside Vim or Neovim with Vim editing on (the default there): the
+    /// prompt's Insert mode keeps to Vim's keys, Ctrl-C leaves Insert as in
+    /// Vim and never clears or quits, and Space leads from Normal.
+    pub fn vim_profile(&self) -> bool {
+        self.in_vim && self.vim
+    }
+    /// Normal on the prompt (Vim editing), with no command pending.
+    fn prompt_normal(&self) -> bool {
+        self.mode == Mode::Draft && self.draft.mode() == V::Normal && !self.draft.pending()
+    }
     /// Put the caret in the prompt, ready to type.
     pub fn focus_composer(&mut self) {
         self.mode = Mode::Draft;
@@ -666,6 +713,14 @@ impl App {
             self.scroll.saturating_sub(n)
         }
     }
+    /// Ask before clearing the left pane (the deck counts what goes).
+    pub fn ask_nuke(&mut self, threads: usize, inbox: usize, kept: usize) {
+        self.ask(Ask::Nuke {
+            threads,
+            inbox,
+            kept,
+        });
+    }
     pub fn ask_trust(&mut self, after: Option<Action>) {
         self.after_trust = after;
         self.ask(Ask::Trust);
@@ -686,6 +741,16 @@ impl App {
         if db.live() {
             self.notice = "Interrupted".into();
             return self.dispatch(Action::Interrupt, cfg, db);
+        }
+        // As in Vim: Ctrl-C leaves Insert; the draft stays and nothing quits.
+        if self.vim_profile() {
+            if self.mode == Mode::Draft && self.draft.mode() == V::Insert {
+                let result = self.draft.edit_normal();
+                self.handle(result);
+            } else {
+                self.notice = "Type :q and press Enter to quit koyori".into();
+            }
+            return Ok(());
         }
         if !self.draft.text().is_empty() {
             if self.cleared.len() == 20 {
@@ -767,7 +832,7 @@ impl App {
                 }
                 wire::identity(&o, g.as_ref()).ok()
             }
-            Provider::Agy => wire::agy_identity().ok(),
+            Provider::Agy | Provider::Dsh => wire::acp_identity(p).ok(),
             Provider::Codex => wire::codex_identity().ok(),
         };
         let pinned = key.is_some_and(|(_, key)| db.native(&key).is_err());
@@ -1023,6 +1088,10 @@ impl App {
                 self.mode = Mode::Agents;
                 Ok(())
             }
+            Pick::Effort(e) => {
+                self.set_effort(e, db);
+                Ok(())
+            }
             Pick::Nothing => {
                 self.mode = Mode::Menu;
                 Ok(())
@@ -1103,7 +1172,7 @@ impl App {
         match action {
             NewTab | NextTab | PrevTab | LeftPane | RightPane | Above | Below | Vertical
             | Horizontal | CloseView | Equal | Handoff | PaneLeft | PaneRight | PaneUp
-            | PaneDown | Sidebar | ClearInbox => self.window = Some(action),
+            | PaneDown | Sidebar | ClearInbox | Nuke => self.window = Some(action),
             ToggleDocs | BuildLane | PlanLane | NextLane | PrevLane => {
                 let lane = match action {
                     ToggleDocs if self.lane == Lane::Docs => Lane::Build,
@@ -1132,6 +1201,10 @@ impl App {
             }
             Dispatch => {
                 self.menu = Menu::dispatch(cfg);
+                self.overlay(Mode::Menu)
+            }
+            Effort => {
+                self.menu = Menu::effort(self.effort.as_deref(), self.route);
                 self.overlay(Mode::Menu)
             }
             Project => {
@@ -1381,6 +1454,22 @@ impl App {
     /// The prompt: readline/opencode editing keys, Enter sends.
     fn draft_key(&mut self, k: KeyEvent, cfg: &config::Config, db: &mut Store) -> Result<()> {
         if self.draft.mode() != V::Insert || self.draft.pending() {
+            // Keys Normal on the prompt has no use for keep koyori's meaning.
+            if self.prompt_normal() {
+                let ctrl = k.modifiers.contains(M::CONTROL);
+                match k.code {
+                    Tab | BackTab if !ctrl => {
+                        self.switch_lane(k.code == BackTab, db);
+                        return Ok(());
+                    }
+                    Char('t') if ctrl => {
+                        self.cycle_effort(k.modifiers.contains(M::ALT), db);
+                        return Ok(());
+                    }
+                    Char('p') if ctrl => return self.dispatch(Action::Commands, cfg, db),
+                    _ => (),
+                }
+            }
             self.vim_key(k);
             return Ok(());
         }
@@ -1431,6 +1520,16 @@ impl App {
         db: &mut Store,
     ) -> Result<()> {
         let m = k.modifiers;
+        // Inside Vim, Insert keeps Vim's keys: readline moves, Ctrl-T (Vim's
+        // indent) and Ctrl-P (Vim's completion) do nothing here.
+        if self.vim_profile()
+            && match k.code {
+                Char(c) => (ctrl && "aebfkdtp".contains(c)) || (alt && "bfd".contains(c)),
+                _ => false,
+            }
+        {
+            return Ok(());
+        }
         let before = self.draft.text().len();
         let caret = match k.code {
             Enter if m.is_empty() => {
@@ -1456,6 +1555,10 @@ impl App {
                 return Ok(());
             }
             Char('p') if ctrl => return self.dispatch(Action::Commands, cfg, db),
+            Char('t') if ctrl => {
+                self.cycle_effort(alt, db);
+                return Ok(());
+            }
             Tab | BackTab if !ctrl && !alt => {
                 self.switch_lane(k.code == BackTab, db);
                 return Ok(());
@@ -1536,6 +1639,7 @@ impl App {
             Char('f') if ctrl => self.scroll_by(false, page),
             Char('b') if ctrl => self.scroll_by(true, page),
             Char('p') if ctrl => self.dispatch(Action::Commands, cfg, db)?,
+            Char('t') if ctrl => self.cycle_effort(k.modifiers.contains(M::ALT), db),
             Char('w' | 'x') if ctrl => {
                 self.pending
                     .push_str(if k.code == Char('w') { " w" } else { " " });
@@ -1613,6 +1717,15 @@ impl App {
                 && (self.completions().is_some() || self.mentions(cfg).is_some())
             {
                 self.slash_hidden = Some(self.draft.text().to_owned());
+            } else if self.mode == Draft
+                && self.vim
+                && self.draft.mode() == V::Insert
+                && !self.draft.pending()
+            {
+                // Vim editing: Esc leaves Insert for Normal on the prompt; Esc
+                // again goes to the transcript.
+                let result = self.draft.edit_normal();
+                self.handle(result);
             } else if self.mode == Draft && (self.vim || self.draft.pending()) {
                 self.edit('\x1b')
             } else if self.mode == Draft {
@@ -1692,6 +1805,7 @@ impl App {
                             }
                         }
                         Ask::Install(i) => self.suspend = Some(Suspend::Install(i)),
+                        Ask::Nuke { .. } => self.nuke = true,
                         Ask::Skip => {
                             self.skip_set = Some(true);
                             self.skip = true;
@@ -1765,6 +1879,16 @@ impl App {
         }
         if self.pending.is_empty() {
             if self.mode == Draft {
+                // Inside Vim, Space leads from Normal on the prompt, as a
+                // mapleader would; Insert types it, and Ctrl-X is Vim's there.
+                if self.vim_profile() {
+                    if k.code == Char(' ') && k.modifiers.is_empty() && self.prompt_normal() {
+                        self.pending.push(' ');
+                        self.since = Some(Instant::now());
+                        return Ok(());
+                    }
+                    return self.draft_key(k, cfg, db);
+                }
                 if ctrl && k.code == Char('x') && !self.draft.pending() {
                     self.pending.push(' ');
                     self.since = Some(Instant::now());
@@ -1803,15 +1927,12 @@ impl App {
             self.cancel();
             return Ok(());
         }
-        if self.embedded
-            && self.mode == Normal
-            && self.pending.starts_with(" s")
-            && !self.bridge.migrated()
-        {
+        let reading = self.mode == Normal || self.prompt_normal();
+        if self.embedded && reading && self.pending.starts_with(" s") && !self.bridge.migrated() {
             self.cancel();
             self.notice = "Reserved by parent · use Ctrl-X in the prompt".into();
         } else if self.embedded
-            && self.mode == Normal
+            && reading
             && self.bridge.migrated()
             && self.pending.len() > 1
             && " slop".starts_with(&self.pending)

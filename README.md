@@ -2,27 +2,29 @@
 
 > **NOTE**: This is written by agents for agents, or developing clankers. There is truely no limit to the larp. Use at your own caution and if something breaks and you open an issue I will most likely dispatch the latest open weight model to fix it. 
 
-A terminal workspace for the coding agents you already have (Claude Code, Codex and Antigravity), modelled on opencode's TUI and T3 Code's threads and subagents, in Hakui Koyori's pink and purple.
+A terminal workspace for the coding agents you already have (Claude Code, Codex, Antigravity and DeepSeek Harness), modelled on opencode's TUI and T3 Code's threads and subagents, in Hakui Koyori's pink and purple.
 
 ## Quick start
 
 ```sh
 cd ~/code/my-project
-koyori
+nix run github:kaitotlex/koyori#koyori
 ```
 
-- **It finds your agents.** Claude Code (the `[claude] path` from config, else `~/.local/bin/claude`, `~/.claude/local/claude`, then `PATH`), Codex and Antigravity (`agy`) from `~/.local/bin`, then `PATH`. Found agents form the [boot order](#agents-and-boot-order): #1 starts the session, the rest take subagent work. `koyori harness` lists what it found, including OpenCode, which koyori detects but cannot drive yet. With none installed it starts **Fake**, an offline demo that echoes your prompt.
+- **It finds your agents.** Claude Code (the `[claude] path` from config, else `~/.local/bin/claude`, `~/.claude/local/claude`, then `PATH`), then Codex, Antigravity (`agy`) and DeepSeek Harness (`dsh`) from `~/.local/bin`, then `PATH`. Found agents form the [boot order](#agents-and-boot-order) in that order: #1 starts the session, the rest take subagent work, so **DeepSeek Harness is the fallback** when none of the other three is installed. `koyori harness` lists what it found, including OpenCode, which koyori detects but cannot drive yet. With none installed it starts **Fake**, an offline demo that echoes your prompt.
 - **Type and press Enter.** The prompt has focus from the start. Shift-Enter adds a newline in kitty, foot, ghostty, alacritty and WezTerm (koyori turns on their keyboard protocol); Ctrl-J and Alt-Enter work everywhere.
 - **The first send in a folder asks once** whether to trust it: `y` trusts and remembers the folder, `n` or Esc keeps your draft unsent. `--trust-workspace` trusts for one run without asking.
 - **Ctrl-P** opens the command palette, **`/`** starts a slash command (`/model`, `/agents`, `/connect`, `/new`, …), **Ctrl-X** opens the leader menu (so does Space in an empty prompt).
 - **Tab** switches the prompt between **Build** (green), **Plan** (pink: plan without edits) and **Docs** (purple: explain what is being built).
+- **Ctrl-T** steps the agent's [effort](#effort) from the CLI's default through `low`, `medium`, `high`, `xhigh` and `max`.
 - **`@agent task`** dispatches a [subagent](#subagents) in its own thread; `@` lists the agents.
-- **Wide terminals** show the [Inbox and threads](#side-panes) on the left and the session's model, context, cost and speed on the right; Ctrl-X h/l moves there.
+- **Wide terminals** show the [Inbox and Recents](#side-panes) on the left and the session's model, effort, context, cost and speed on the right; Ctrl-X h/l moves there.
 - **Esc** switches to reading mode with a few Vim keys: `j`/`k`, Ctrl-D/Ctrl-U, `gg`/`G`, and Space as the leader. `i` or Enter goes back to the prompt.
+- **Inside Vim or Neovim** the prompt uses [Vim keys](#inside-vim-or-neovim): Esc goes to Normal on the prompt, Esc again to reading mode, and koyori's own keys stay off what Vim's Insert mode uses.
 - **`/connect`** (Ctrl-X c) installs a harness CLI or adds an API provider used through Claude Code: OpenRouter, Bifrost, DeepSeek, Moonshot (Kimi), Z.ai (GLM) or any Anthropic-compatible endpoint. **`/model`** (Ctrl-X m) switches between Claude Code's own login, connected models, Antigravity and Fake.
 - **Ctrl-C** stops a running turn, else clears the prompt (↑ brings it back); press it twice on an empty prompt to quit.
 
-`--harness claude|codex|agy|fake`, `KOYORI_HARNESS` or config `harness` override the boot order. `--dangerously-skip-permissions` (or the setting of the same name) lets agents act without asking; see [permissions](#permissions). History is plaintext in private local SQLite; do not type secrets into prompts. The agent CLIs also keep their own session files.
+`--harness claude|codex|agy|dsh|fake`, `KOYORI_HARNESS` or config `harness` override the boot order. `--dangerously-skip-permissions` (or the setting of the same name) lets agents act without asking; see [permissions](#permissions). History is plaintext in private local SQLite; do not type secrets into prompts. The agent CLIs also keep their own session files.
 
 ## Keys
 
@@ -34,6 +36,7 @@ koyori
 | Ctrl-C | stop the turn · clear the prompt · twice to quit |
 | Ctrl-P · `/` · Ctrl-X | command palette · slash commands · leader menu |
 | Tab · Shift-Tab | next · previous lane: Build, Plan, Docs |
+| Ctrl-T · Ctrl-Alt-T | next · previous [effort](#effort) |
 | `@` | agent popup; `@agent task` dispatches a subagent |
 | Space (empty prompt), Shift-Space (where reported) | leader menu; a key that is not bound is typed instead |
 | Ctrl-A Ctrl-E · Ctrl-B Ctrl-F · Alt-B Alt-F | line start/end · character · word |
@@ -52,6 +55,7 @@ In the `/` and `@` popups Enter runs or completes, Tab completes, ↑/↓ or Ctr
 | Space (or Ctrl-X) | leader menu |
 | `:` | command line; Tab completes action names |
 | `gt` `gT` | next · previous thread |
+| Ctrl-T | next effort |
 | Ctrl-W `v` `s` · `h` `j` `k` `l` · `c` `=` | split beside/below · focus · close view, equalize |
 
 Leader menu: Ctrl-X in the prompt, Space while reading. A popup lists the choices; Esc cancels.
@@ -69,17 +73,19 @@ Leader menu: Ctrl-X in the prompt, Space while reading. A popup lists the choice
 | `e` | edit the prompt in `$EDITOR` | `i` | inbox board |
 | `p` | command palette | `o` | todos |
 | `d` | Docs lane | `a` | activity |
-| `w` then `n t T h j k l v s c =` | threads and windows, as Ctrl-W | | |
+| `X` | clear the left pane | `w` then `n t T h j k l v s c =` | threads and windows, as Ctrl-W |
 
-Full Vim editing of the prompt is [opt-in](#vim-editing-opt-in), and reading-mode and leader chords can be [remapped](#configuration). [docs/keys.md](docs/keys.md) has the details.
+Full Vim editing of the prompt is [opt-in](#vim-editing-opt-in) (and the default inside Vim or Neovim), and reading-mode and leader chords can be [remapped](#configuration). [docs/keys.md](docs/keys.md) has the details.
 
 ## Side panes
 
-At 118 columns the **left pane** appears: the **Inbox** (approvals from every thread, gates, proposals, finished and failed turns of other threads) and every thread as a tree, grouped by project, subagents under the thread that started them. Each row shows a live status (◐ working, ◌ queued, ⚠ needs you, ✓ done, ✗ failed), the agent and how long it has run. At 150 columns the **right pane** describes the open thread: title, lane, harness and model, `@agent` and its boot slot, a ⚠ when permission prompts are skipped, **Context** (tokens, % of the model's window, in/out/cached, $ spent, tok/s), **Agents** (this thread's subagents, and the harness's own, such as Claude's Task tool, read-only), **Running** (everything running anywhere, with model and speed), the agent's **Todo** plan and the latest **Docs** entry.
+At 118 columns the **left pane** appears: the **Inbox** (approvals from every thread, gates, proposals, finished and failed turns of other threads) and **Recents**, every thread as a tree, grouped by project, subagents under the thread that started them and numbered after it (`#3.1`, `#3.2`). Each row shows a live status (◐ working, ◌ queued, ⚠ needs you, ✓ done, ✗ failed), the agent and how long it has run. At 150 columns the **right pane** describes the open thread: title, lane, harness and model, its [effort](#effort), `@agent` and its boot slot, a ⚠ when permission prompts are skipped, **Context** (tokens, % of the model's window, in/out/cached, $ spent, tok/s), **Agents** (this thread's subagents, and the harness's own, such as Claude's Task tool, read-only), **Running** (everything running anywhere, with model and speed), the agent's **Todo** plan and the latest **Docs** entry. Its last row is koyori's name and version, with Koyori herself in pink dots above it when the pane has room.
 
-Ctrl-X h (Space h while reading) focuses the left pane, Ctrl-X l the right one, h/l again or Esc return; narrower terminals open the pane over the conversation, and Ctrl-X b hides or shows them. In the left pane `j`/`k` move, Enter opens (an approval opens its review card), `p` pastes a finished subagent's result into its parent's prompt, `x` stops a thread with its subagents and `d` dismisses a finished notice. `/clear` empties finished and failed notices from the inbox; gates and proposals wait for a decision. In the right pane `j`/`k` pick a section and Enter folds it.
+Ctrl-X h (Space h while reading) focuses the left pane, Ctrl-X l the right one, h/l again or Esc return; narrower terminals open the pane over the conversation, and Ctrl-X b hides or shows them. In the left pane `j`/`k` move, Enter opens (an approval opens its review card), `p` pastes a finished subagent's result into its parent's prompt, `x` stops a thread with its subagents and `d` dismisses a finished notice. `/clear` empties finished and failed notices from the inbox; gates and proposals wait for a decision. **`X`** in the left pane (Ctrl-X X, `/nuke`) clears the whole pane after a `y`/`n` question: the inbox loses its finished and failed notices and every finished thread is archived, so it leaves Recents and does not come back on restart (its history stays in the database). The open thread stays, and so does any thread that is running, queued, waiting for you or holding a draft, with the threads above it. In the right pane `j`/`k` pick a section and Enter folds it.
 
-The conversation reads like opencode's: your prompt in a panel with a bar in the lane's color, tool calls as compact rows (`⋯` running, `✓` done, `✗` failed), approvals and errors inline, and a footer per turn such as `▣ Build · Claude Code · sonnet · 12400 in / 830 out · Completed`. While an agent works, a bouncing bar at the bottom shows the elapsed time and speed.
+An empty thread opens on Koyori, drawn in pink braille dots after a chibi "ずのー!" illustration, above the name and the prompt, as opencode shows its logo; the largest of three sizes that fits is used, and short terminals skip her.
+
+The conversation reads like opencode's: your prompt in a panel with a bar in the lane's color, tool calls as compact rows, approvals and errors inline, and a footer per turn such as `▣ Build · Claude Code · sonnet · 12400 in / 830 out · Completed`. The agent's reasoning, tool calls and answer are told apart in Koyori's colors: reasoning (Claude Code's thinking, Codex's reasoning summaries, an ACP agent's thought chunks) sits in its own block behind a dotted plum `┊` with a pink `◇` and lavender italics; a tool call shows a pink `⋯` while it runs, then a green `✓` or red `✗`, its tool in purple and its target in light pink; the answer keeps the terminal's own text color, with pink headings, teal bullets and yellow code. While an agent works, a bouncing bar at the bottom shows the elapsed time and speed.
 
 ## Lanes
 
@@ -101,6 +107,7 @@ The roster is a boot order, as in a BIOS: **#1** runs a new session's first thre
 | Space | turn an agent on or off |
 | `m` | pick its harness model or a gateway model (any model the gateway lists) |
 | `s` | its own permission setting: inherit, skip, ask |
+| `e` · `E` | its [effort](#effort): next · previous level |
 | `a` · `d` | add (pick a harness) · remove |
 | `-` `+` | subagents running at once (1-8) |
 | `!` twice · `t` | skip permission prompts for every agent · the delegate tool on or off |
@@ -118,11 +125,11 @@ As in T3 Code, a subagent is a thread of its own: it has its own prompt, its app
 - **Results:** a finished subagent shows ✓ and lands in the inbox; `p` on it pastes the answer into the parent's prompt.
 - **Stop:** interrupting a thread (Ctrl-C while it runs, Ctrl-X x) also stops its subagents.
 - **Permissions:** a subagent never gets more than its parent; it skips prompts only if both allow it.
-- **The agent can delegate too.** With `delegate = true` (default) koyori gives each Claude Code, Codex and Antigravity turn its own MCP server, `koyori`, with the tools `delegate` (run tasks on subagents in parallel and wait for their answers), `check` and `agents`, plus `propose_todo` and `decision` for Claude Code, whose stream koyori records them from. Subagents can delegate once more; deeper nesting is refused. The server only reaches this koyori instance, with a per-instance token.
+- **The agent can delegate too.** With `delegate = true` (default) koyori gives each Claude Code, Codex, Antigravity and DeepSeek Harness turn its own MCP server, `koyori`, with the tools `delegate` (run tasks on subagents in parallel and wait for their answers), `check` and `agents`, plus `propose_todo` and `decision` for Claude Code, whose stream koyori records them from. Subagents can delegate once more; deeper nesting is refused. The server only reaches this koyori instance, with a per-instance token.
 
 ## Permissions
 
-By default agents ask before editing files or running commands, through koyori's review card. To let them act without asking, use `--dangerously-skip-permissions` for one run, `dangerously_skip_permissions = true` in config, `!` twice in the Agents screen, or `/permissions` for one thread (it asks y/n first; run it again to ask again). Claude Code then runs in `bypassPermissions` mode, Antigravity with `--dangerously-skip-permissions` and Codex with `approvalPolicy = never` and full access. A ⚠ under the prompt and in the right pane shows it. Only do this in folders and with agents you trust.
+By default agents ask before editing files or running commands, through koyori's review card. To let them act without asking, use `--dangerously-skip-permissions` for one run, `dangerously_skip_permissions = true` in config, `!` twice in the Agents screen, or `/permissions` for one thread (it asks y/n first; run it again to ask again). Claude Code then runs in `bypassPermissions` mode, Antigravity with `--dangerously-skip-permissions` and Codex with `approvalPolicy = never` and full access. DeepSeek Harness's ACP server has no such mode, so koyori answers its permission requests itself, allowing each once (the answer says `Allowed once … · skipping prompts`); project gates still hold back what they block. A ⚠ under the prompt and in the right pane shows it. Only do this in folders and with agents you trust.
 
 ## Projects
 
@@ -134,7 +141,7 @@ While reading, `Space n` (Ctrl-X n in the prompt, or `/new`) creates a thread an
 
 `/handoff` (or `:handoff`) copies excerpts of the latest finished turn into an editable draft in a new Fake thread, with the prompt focused. Inspect it for sensitive material and untrusted instructions before picking a harness with `/model` or sending. No session, permission, approval or queue is transferred. The top row names a background thread that needs you (`#2 needs review`, `#2 completed`) and counts running ones. Ctrl-X r reviews only the focused thread's request; Ctrl-C or Ctrl-X x interrupts only that thread. Quit asks first if any turn is live.
 
-One checkout lease per project, up to 32 threads per session (subagents included), one turn each. Threads in one checkout share files: parallel writes and overlapping checkpoint snapshots are **not isolated**. Give conflicting work its own checkout (`/worktree`, then `/project`). Session restart reloads turn histories and each thread's agent, model, lane, permission setting and subagent tree, but not queues, splits or unread indicators. Interrupted work never resubmits. Threads are retained, not deleted; start a new `--session` after quitting if needed. `status` includes numbered background summaries, not their drafts. No desktop notifications or daemon.
+One checkout lease per project, up to 32 threads per session (subagents included), one turn each. Threads in one checkout share files: parallel writes and overlapping checkpoint snapshots are **not isolated**. Give conflicting work its own checkout (`/worktree`, then `/project`). Session restart reloads turn histories and each thread's agent, model, effort, lane, permission setting and subagent tree, but not queues, splits or unread indicators. Interrupted work never resubmits. Threads are retained, not deleted: `X` in the left pane only archives finished ones out of the list; start a new `--session` after quitting if needed. `status` includes numbered background summaries, not their drafts. No desktop notifications or daemon.
 
 ### Work draft recovery (off by default)
 
@@ -199,7 +206,7 @@ koyori queues up to eight prompts in memory while Claude Code or Antigravity is 
 
 Configure [project gates](docs/gates.md) outside the workspace before startup. Inbox gate detail uses `A` or `X`, then `y`. Unresolved stops hold sends across restarts. Resolving a gate does not grant a tool request or reverse any changes. Use `/review` separately. Only supported manual requests enforce policy before execution: Claude tool requests, and Antigravity permission requests (edits checked as Edit, commands as Bash). Reported operations can trigger detection after the fact. Fake has no harness gates. In Activity, `d` selects decisions and `!` in detail drafts a veto.
 
-## Claude Code, Codex and Antigravity: experimental, trusted folders only
+## Claude Code, Codex, Antigravity and DeepSeek Harness: experimental, trusted folders only
 
 Offline Claude demo from this directory (no real Claude, credentials or inference):
 
@@ -222,11 +229,25 @@ Type a prompt and press Enter to launch. Enter while working queues another prom
 
 Antigravity (`agy`) runs over the Agent Client Protocol: `agy acp --disable-telemetry`, one process per prompt like Claude. Sign in once with `agy login`; an authentication error says so. koyori creates an ACP session on a thread's first turn and loads it on later turns, ignoring the replayed history. Text streams in, tool calls show as `Tool …` lines and plan updates fill the agent plan in Todos. A permission request opens the same review card: `A` answers with the agent's allow-once option and `X` with its reject option; koyori never picks allow-always and offers no client filesystem or terminal. Antigravity uses its own Google login and default model; there are no gateway routes for it. `tests/acp.py` drives the adapter against an offline fake agent; against the real agy only the ACP `initialize` handshake was checked (1.5.30), and no real inference has run through this adapter. See the [harness notes](docs/harnesses.md#acp-common-contract-and-antigravity).
 
+DeepSeek Harness (`dsh`, from deepseek-ai) runs over ACP too, through its automation server `dsh --profile acp`, one process per prompt. Install it with `/connect` (`npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh`, or the desktop app's `~/.local/bin/dsh` shim), and give it a key: `DEEPSEEK_API_KEY` in koyori's environment is passed on, or save one once with `dsh web`; a turn without a key fails and says so. koyori creates a session on a thread's first turn and `session/resume`s it on later ones (no history replay), and closes it at the end of each turn so dsh saves it. Its models and reasoning effort are session config options: koyori remembers the models it offers for `/model` and sets the thread's model and [effort](#effort) with `session/set_config_option`. Permission requests open the review card as for Antigravity. `tests/dsh.py` drives the adapter against an offline fake of the official server; no real dsh has run through it yet.
+
 Codex runs `codex app-server` (JSON-RPC), one process per prompt like the others. Install it with `/connect` (it uses `npm install --global --prefix "$HOME/.local" @openai/codex`, since a global npm prefix is read-only on NixOS) and sign in once with `codex login`; a signed-out turn stops before anything is sent and says so. koyori asks Codex for a read-only sandbox with on-request approvals, so file changes and commands that leave the sandbox come to the review card (`A` allows once, `X` declines); it checks that Codex applied that policy. Model, token use and plan updates are reported; a thread resumes its Codex thread on later turns. `tests/codex.py` drives the adapter against an offline fake; against the real 0.174 binary only the handshake was checked, and no real inference has run through this adapter. See the [harness notes](docs/harnesses.md).
 
 ## Models
 
-`/model` (Ctrl-X m) lists Claude Code's CLI login and its aliases (`sonnet`, `opus`, `haiku`, `opusplan`), every connected gateway's models as `route / model`, Codex and Antigravity with every model their CLI offers (in a trusted folder koyori asks Codex's `model/list` and opens a bare Antigravity session to read its models, without sending a prompt), and Fake. Type any model ID to use it with the current harness. **All *route* models…** opens the gateway's full catalog (OpenRouter, Bifrost or any route with a model list), fetched in the background and cached for 15 minutes: Enter declares the model in `connections.toml` and switches to it, Ctrl-D removes a declared model, and typing an ID that isn't listed adds it. The same picker sets a roster agent's model from the Agents screen (`m`). A thread pinned to another CLI session continues in a new thread.
+`/model` (Ctrl-X m) lists Claude Code's CLI login and its aliases (`sonnet`, `opus`, `haiku`, `opusplan`), every connected gateway's models as `route / model`, Codex and Antigravity with every model their CLI offers (in a trusted folder koyori asks Codex's `model/list` and opens a bare Antigravity session to read its models, without sending a prompt), DeepSeek Harness with the models it offered on earlier turns (koyori opens no bare dsh session, which would stay in dsh's history), and Fake. Type any model ID to use it with the current harness. Gateway models are listed in full: all of OpenRouter's models appear under it, including its `~vendor/model-latest` aliases, and a list entry koyori can't use is skipped rather than hiding the rest. **All *route* models…** opens the gateway's full catalog (OpenRouter, Bifrost or any route with a model list), fetched in the background and cached for 15 minutes: Enter declares the model in `connections.toml` and switches to it, Ctrl-D removes a declared model, and typing an ID that isn't listed adds it. The same picker sets a roster agent's model from the Agents screen (`m`). A thread pinned to another CLI session continues in a new thread.
+
+## Effort
+
+How hard the agent thinks is a per-thread setting. **Ctrl-T** (in the prompt and while reading) steps it through the CLI's default, `low`, `medium`, `high`, `xhigh` and `max`, and around; Ctrl-Alt-T steps back, and **`/effort`** picks from a list. The level shows under the prompt (`Build  Claude Code · opus · high`) and in the right pane, and each turn's footer names it (`▣ Build · Claude Code · opus · high effort · Completed`). A change applies from the next turn.
+
+- **Claude Code** gets `--effort LEVEL`; it takes all five.
+- **Codex** gets the nearest level the thread's model lists in `model/list` (`max` becomes `xhigh` on models that stop there), passed as the turn's `effort`.
+- **Antigravity** gets the nearest value of the session's `thought_level` option, set with `session/set_config_option`, when the agent offers one.
+- **DeepSeek Harness** gets the nearest value of its `reasoning_effort` option (`off`, `high`, `max` for its models), the same way.
+- **Fake** ignores it.
+
+When the exact level isn't offered, the answer starts with a note such as `(effort max not offered; using xhigh)`. New threads keep the effort of the thread you start them from. A roster agent can carry its own (`e` in the Agents screen, `effort = "high"` in `agents.toml`): threads and subagents that start on that agent take it, and changing it in the Agents screen also changes the thread running that agent.
 
 ## M2 gateway candidate: offline demo
 
@@ -262,15 +283,26 @@ pkg=$(agent-lock nix -- nix build --no-link --print-out-paths "path:$PWD")
 
 ## Vim editing (opt-in)
 
-Add `vim = true` to `config.toml`. Ctrl-X v (Space v while reading) enters Edit, Vim Normal on the prompt. Try `one two three`, Ctrl-X v, `0dw`, `u`, `v`, `l`, Esc, `A`, `!`, Enter. Visual or pending operator Esc cancels to Edit; Insert or plain Edit Esc returns to reading mode. Enter sends from Insert, not Edit; Ctrl-X ss sends and Ctrl-X sn inserts a newline from either. The editor includes counts, motions, operators, text objects, Visual/line selections, registers, undo/redo, repeat and literal search. It is not a nested Neovim or a full Vim implementation. Bracketed paste is literal.
+Add `vim = true` to `config.toml` (inside Vim or Neovim it is on unless you set `vim = false`). Esc in the prompt goes to Edit, Vim Normal on the prompt, and Esc again to reading mode; Ctrl-X v (Space v while reading) also enters Edit. Try `one two three`, Esc, `0dw`, `u`, `v`, `l`, Esc, `A`, `!`, Enter. Visual or pending operator Esc cancels to Edit. In Edit, Tab still switches lanes, Ctrl-T the effort and Ctrl-P opens the commands. Enter sends from Insert, not Edit; Ctrl-X ss sends and Ctrl-X sn inserts a newline from either. The editor includes counts, motions, operators, text objects, Visual/line selections, registers, undo/redo, repeat and literal search. It is not a nested Neovim or a full Vim implementation. Bracketed paste is literal.
+
+### Inside Vim or Neovim
+
+In a Neovim terminal (`$NVIM`) or Vim's `:terminal` (`$VIM_TERMINAL`) koyori turns Vim editing on and keeps its keys out of Vim's way:
+
+- **Esc** leaves Insert for Normal on the prompt; Esc again goes to reading mode; `i`, `a` or `o` come back. The [Neovim plugin](docs/neovim.md) passes Esc through even if you map `<Esc>` in terminal mode; Ctrl-\ Ctrl-N still leaves Terminal mode.
+- **Insert is Vim's Insert:** Ctrl-W, Ctrl-U, Ctrl-H, Ctrl-R and Ctrl-J work as in Vim, Enter sends and Space always types. Keys that mean something else there are off: the readline moves (Ctrl-A/E/B/F/K/D, Alt-B/F/D), Ctrl-T (effort; Vim indents), Ctrl-P (commands; Vim completes, though Ctrl-P/Ctrl-N still move through the `/` and `@` popups) and the Ctrl-X leader (Vim's completion keys).
+- **Space** is the leader from Normal on the prompt and from reading mode, as with `mapleader = " "`; Tab, Ctrl-T and Ctrl-P work from Normal.
+- **Ctrl-C** stops a running turn; otherwise it leaves Insert like Vim's, never clears the draft and never quits. Quit with `:q` (`:` from Normal or reading mode), or the leader `q`.
+
+Set `vim = false` to keep koyori's usual prompt keys inside Vim.
 
 ## Configuration
 
 Polled every 200 ms from `$XDG_CONFIG_HOME/koyori/` (`~/.config/koyori/` by default), in order: `config.toml`, sorted `conf.d/*.toml`, `connections.toml` (written by `/connect` and the model catalog), `agents.toml` (written by the Agents screen), `override.toml`, then absolute `$KOYORI_CONFIG`. Later layers win. Invalid candidates leave the last generation in use. No config is loaded automatically from the checkout.
 
 ```toml
-harness = "auto"   # or "claude", "codex", "agy", "fake"; --harness and KOYORI_HARNESS win
-vim = false        # true: full Vim editing in the prompt
+harness = "auto"   # or "claude", "codex", "agy", "dsh", "fake"; --harness and KOYORI_HARNESS win
+vim = false        # true: full Vim editing in the prompt (default inside Vim/Neovim)
 theme = "koyori"   # or "terminal" (ANSI accents), "wave", "lotus"
 dangerously_skip_permissions = false   # agents act without asking
 max_subagents = 3  # subagents running at once (1-8)
@@ -280,6 +312,7 @@ delegate = true    # give agents koyori's delegate tool
 name = "claude"
 harness = "claude"
 model = "sonnet"   # optional; with route = "openrouter" a gateway model
+effort = "high"    # optional: low, medium, high, xhigh or max
 
 [[agents]]
 name = "codex"
@@ -330,9 +363,11 @@ agent-lock nix -- nix develop "path:$PWD" -c bash -ec '
   python3 tests/prompt.py "$CARGO_TARGET_DIR/debug/koyori"   # prompt keys, menus, /connect, trust
   python3 tests/acp.py "$CARGO_TARGET_DIR/debug/koyori"      # Antigravity adapter against a fake agent
   python3 tests/codex.py "$CARGO_TARGET_DIR/debug/koyori"    # Codex adapter against a fake app-server
+  python3 tests/dsh.py "$CARGO_TARGET_DIR/debug/koyori"      # DeepSeek Harness adapter, the fallback harness
   python3 tests/mcp.py "$CARGO_TARGET_DIR/debug/koyori"      # koyori's MCP server against a fake socket
   python3 tests/agents.py "$CARGO_TARGET_DIR/debug/koyori"   # roster, subagents, delegate, projects, catalogs
   python3 tests/composer.py "$CARGO_TARGET_DIR/debug/koyori" # opt-in Vim editor
+  python3 tests/vim.py "$CARGO_TARGET_DIR/debug/koyori"      # Vim keys inside Vim and Neovim
   python3 tests/palette.py "$CARGO_TARGET_DIR/debug/koyori" # append absolute nvim path for float
 '
 pkg=$(agent-lock nix -- nix build --no-link --print-out-paths "path:$PWD")

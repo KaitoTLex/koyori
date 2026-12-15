@@ -12,6 +12,8 @@ enum Phase {
     Init,
     Account,
     Thread,
+    /// Reading `model/list` for the efforts the thread's model offers (page).
+    Efforts(u8),
     Turn,
 }
 /// Codex token counts; input includes the cached part.
@@ -58,6 +60,8 @@ pub struct Codex {
     base: Option<Tokens>,
     usage: bool,
     failure: Option<String>,
+    /// The effort asked for; the turn gets the nearest the model offers.
+    effort: Option<String>,
 }
 /// Streams koyori doesn't show; they would only count against the stream limit.
 const QUIET: [&str; 9] = [
@@ -222,6 +226,7 @@ impl Run {
             stats: Stats::default(),
             natives: vec![],
             skip: launch.skip && !launch.plan,
+            auto: false,
             plan: launch.plan,
             io,
             key,
@@ -231,6 +236,8 @@ impl Run {
             ready: false,
             partial: String::new(),
             last: String::new(),
+            thought: String::new(),
+            thinking: String::new(),
             items: 0,
             requests: Default::default(),
             seen: Default::default(),
@@ -251,8 +258,73 @@ impl Run {
                 base: None,
                 usage: false,
                 failure: None,
+                effort: launch
+                    .effort
+                    .clone()
+                    .filter(|e| EFFORTS.contains(&e.as_str())),
             }),
         })
+    }
+    /// Start the turn, at the effort chosen for it.
+    fn codex_turn(&mut self, effort: Option<String>) -> Result<()> {
+        let c = self.codex();
+        let t = c.id.clone().context("no Codex thread")?;
+        let text = std::mem::take(&mut c.prompt);
+        let mut params =
+            json!({"threadId":t,"input":[{"type":"text","text":text,"text_elements":[]}]});
+        if let Some(e) = effort {
+            params["effort"] = json!(e);
+        }
+        self.codex_call("turn/start", params)?;
+        self.codex().phase = Phase::Turn;
+        Ok(())
+    }
+    /// A `model/list` page: start the turn at the effort nearest to the one
+    /// asked for that the thread's model offers, or read the next page.
+    fn codex_efforts(&mut self, db: &mut Store, page: &V, n: u8) -> Result<()> {
+        let want = self.codex().effort.clone().context("no effort")?;
+        let model = self.stats.model.clone().unwrap_or_default();
+        let listed = page["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["model"] == model.as_str() || m["id"] == model.as_str());
+        let chosen = match listed {
+            Some(m) => {
+                let offered: Vec<(String, String)> = m["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(16)
+                    .filter_map(|o| {
+                        let e = clean(&o["reasoningEffort"]);
+                        (!e.is_empty()).then(|| (e.clone(), e))
+                    })
+                    .collect();
+                nearest(&want, &offered)
+            }
+            None if !page["nextCursor"].is_null() && n < 5 => {
+                let cursor = page["nextCursor"].clone();
+                self.codex_call("model/list", json!({"includeHidden":true,"cursor":cursor}))?;
+                self.codex().phase = Phase::Efforts(n + 1);
+                return Ok(());
+            }
+            // A model Codex doesn't list: its levels end at xhigh.
+            None => Some(if want == "max" {
+                "xhigh".into()
+            } else {
+                want.clone()
+            }),
+        };
+        if chosen.as_deref() != Some(want.as_str()) {
+            let using = chosen.as_deref().unwrap_or("the default");
+            self.emit(
+                db,
+                "item.delta",
+                &format!("(effort {want} not offered; using {using})\n"),
+            )?;
+        }
+        self.codex_turn(chosen)
     }
     fn codex(&mut self) -> &mut Codex {
         self.codex.as_mut().expect("Codex run")
@@ -318,13 +390,18 @@ impl Run {
                         "unexpected Codex response"
                     );
                     if !v["error"].is_null() {
+                        // Without the model list, effort falls back to the plain levels.
+                        if matches!(self.codex().phase, Phase::Efforts(_)) {
+                            self.codex_efforts(db, &json!({}), u8::MAX)?;
+                            continue;
+                        }
                         let mut message = failure(&v["error"], "Codex request failed");
                         if self.codex().phase == Phase::Thread && self.native.is_some() {
                             message.push_str(" · if this persists, open a new thread");
                         }
                         anyhow::bail!(message);
                     }
-                    self.codex_reply(&v["result"])?;
+                    self.codex_reply(db, &v["result"])?;
                 }
                 (Some(method), Some(rpc)) => {
                     self.codex_flush(db, &mut chunk)?;
@@ -341,7 +418,7 @@ impl Run {
         self.codex_flush(db, &mut chunk)?;
         Ok(false)
     }
-    fn codex_reply(&mut self, r: &V) -> Result<()> {
+    fn codex_reply(&mut self, db: &mut Store, r: &V) -> Result<()> {
         match self.codex().phase {
             Phase::Init => {
                 ensure!(r.is_object(), "invalid Codex initialize result");
@@ -384,16 +461,18 @@ impl Run {
                             && r["sandbox"]["type"] == "readOnly"),
                     "unsafe Codex approval or sandbox policy"
                 );
-                self.codex().id = Some(t.clone());
+                self.codex().id = Some(t);
                 self.ready = true;
                 self.stats.model = r["model"].as_str().map(|m| plain(m, 80));
-                let text = std::mem::take(&mut self.codex().prompt);
-                self.codex_call(
-                    "turn/start",
-                    json!({"threadId":t,"input":[{"type":"text","text":text,"text_elements":[]}]}),
-                )?;
-                self.codex().phase = Phase::Turn;
+                if self.codex().effort.is_some() {
+                    // Levels differ by model; ask which this one offers.
+                    self.codex_call("model/list", json!({"includeHidden":true}))?;
+                    self.codex().phase = Phase::Efforts(1);
+                } else {
+                    self.codex_turn(None)?;
+                }
             }
+            Phase::Efforts(n) => self.codex_efforts(db, r, n)?,
             Phase::Turn => {
                 let t = id(&r["turn"]["id"])?.to_owned();
                 let c = self.codex();
@@ -634,6 +713,29 @@ impl Run {
     }
     fn codex_item(&mut self, db: &mut Store, item: &V, chunk: &mut String) -> Result<()> {
         let key = clean(&item["id"]);
+        if item["type"] == "reasoning" {
+            // The summary when Codex wrote one, else the reasoning itself.
+            let parts = |k: &str| -> Vec<String> {
+                item[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            };
+            let mut text = parts("summary");
+            if text.is_empty() {
+                text = parts("content");
+            }
+            let text = text.join("\n\n");
+            if !text.trim().is_empty() {
+                self.codex_flush(db, chunk)?;
+                ensure!(text.len() <= 262144, "answer limit");
+                self.thought.push_str(&text);
+                self.think(db, true)?;
+            }
+            return Ok(());
+        }
         if item["type"] == "agentMessage" {
             // The final text; send what the deltas missed.
             let full = item["text"].as_str().unwrap_or_default();

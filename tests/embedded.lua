@@ -7,6 +7,8 @@ if vim.env.TOGGLE then
   require('toggleterm').setup({shade_terminals=false, float_opts={border='single',width=function() return vim.o.columns-2 end,height=35}})
 end
 vim.keymap.set('t','<C-Esc>',[[<C-\><C-n>]])
+-- A common terminal mapping; koyori's buffer shadows it so Esc reaches the prompt.
+vim.keymap.set('t','<Esc>',[[<C-\><C-n>]])
 vim.keymap.set({'n','t','v'},'<C-l>',function() vim.g.parent_key=true end)
 vim.keymap.set('n','+','<C-a>')
 vim.keymap.set('n','-','<C-x>')

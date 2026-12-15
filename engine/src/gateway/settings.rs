@@ -26,7 +26,7 @@ impl Route {
     pub fn settings(&self, name: &str, h: &str, id: &str) -> Result<Settings> {
         self.validate(name)?;
         ensure!(
-            self.compatibility(h) != "unsupported" && identifier(id),
+            self.compatibility(h) != "unsupported" && model_id(id),
             "unsupported gateway selection"
         );
         let base = self.base.as_deref().unwrap_or("https://openrouter.ai/api");

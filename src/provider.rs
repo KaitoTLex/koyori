@@ -41,6 +41,8 @@ pub enum Provider {
     Claude,
     Agy,
     Codex,
+    /// DeepSeek Harness (`dsh`), driven over ACP like Antigravity.
+    Dsh,
 }
 impl Provider {
     pub fn name(self) -> &'static str {
@@ -49,6 +51,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Agy => "agy",
             Self::Codex => "codex",
+            Self::Dsh => "dsh",
         }
     }
     pub fn label(self) -> &'static str {
@@ -57,6 +60,7 @@ impl Provider {
             Self::Claude => "Claude Code",
             Self::Agy => "Antigravity",
             Self::Codex => "Codex",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 }
@@ -77,8 +81,10 @@ impl Options {
                 .as_ref()
                 .is_none_or(|m| (1..=128).contains(&m.len())
                     && !m.starts_with('-')
-                    && m.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b))),
+                    // OpenRouter's `~vendor/model-latest` aliases.
+                    && m.strip_prefix('~').unwrap_or(m).bytes().enumerate().all(|(i, b)| {
+                        b.is_ascii_alphanumeric() || (i > 0 && b"-._:/".contains(&b))
+                    })),
             "invalid model"
         );
         Ok(())

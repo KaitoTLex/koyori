@@ -61,8 +61,21 @@ def main():
     # Resuming replays the restored usage of earlier turns.
     if how=='thread/resume':usage('turn-old',tokens(250,90,50,300),tokens(150,50,30,180),200000)
     if unsafe:log('sessions','unsafe');read(eof=True);raise AssertionError('used with an unsafe policy')
-    q=read();rid=q['id'];p=q['params']
-    assert rid==3 and q['method']=='turn/start' and set(p)=={'threadId','input'} and p['threadId']=='thr-1',q
+    q=read();n=3
+    # With an effort set, koyori first reads which levels the thread's model offers.
+    while q['method']=='model/list':
+        assert q['id']==n and q['params']['includeHidden'] is True,q
+        if 'cursor' not in q['params']:
+            send(id=n,result=dict(data=[dict(id='o',model='other',displayName='Other',supportedReasoningEfforts=[])],nextCursor='p2'))
+        else:
+            assert q['params']['cursor']=='p2',q
+            levels=[dict(reasoningEffort=e,description=e) for e in ('low','medium','high')]
+            send(id=n,result=dict(data=[dict(id='f',model='gpt-fake',displayName='Fake',supportedReasoningEfforts=levels)],nextCursor=None))
+        q=read();n+=1
+    rid=q['id'];p=q['params']
+    assert rid==n and q['method']=='turn/start' and set(p)<={'threadId','input','effort'} and p['threadId']=='thr-1',q
+    assert ('effort' in p)==(n==5),q
+    log('efforts',p.get('effort','-'))
     [block]=p['input'];text=block['text']
     assert block==dict(type='text',text=text,text_elements=[]),block
     log('calls',text);log('sessions',how)
@@ -77,6 +90,7 @@ def main():
     note('item/completed',turnId=turn,completedAtMs=0,item=user)
     def done(status='completed',error=None):note('turn/completed',turn=dict(started,status=status,error=error))
     if text=='hi':
+        note('item/completed',turnId=turn,completedAtMs=0,item=dict(type='reasoning',id='r1',summary=['**Look around**\n\nList the files'],content=['raw']))
         note('item/agentMessage/delta',turnId=turn,itemId='m1',delta='Hello ')
         note('item/agentMessage/delta',turnId=turn,itemId='m1',delta='world')
         note('turn/plan/updated',turnId=turn,explanation=None,plan=[dict(step='Look',status='inProgress')])
@@ -209,6 +223,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         def picked(s,*k): return {x:s[x] for x in k}
         [(prompt,answer,state)]=turns()
         assert answer.startswith('codex · default · manual\n') and answer.count('Hello world')==1,answer
+        assert '\u2234 Look around\n\u2234 List the files\nHello world' in answer and 'raw' not in answer,answer
         assert 'Tool Run ls -la' in answer and 'c1 done' in answer and '160 in / 50 out' in answer,answer
         assert db.execute("select title,state from cards where kind='Plan'").fetchall()==[('Look','in_progress')]
         [s]=stats()
@@ -281,12 +296,19 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         keys(b'first\r');wait(turns=2,last='completed')
         keys(b'next\r');wait(turns=3,last='completed')
         assert fake('sessions')[-3:]==['thread/start','thread/start','thread/resume'],fake('sessions')
+        keys(b'\x14'*5);wait(effort='max')
+        keys(b'deep\r');wait(turns=4,last='completed')
+        assert fake('efforts')[-1]=='high',fake('efforts')
+        answer=db.execute("select answer from turns where prompt='deep'").fetchone()[0]
+        assert answer.startswith('codex \u00b7 default \u00b7 manual \u00b7 max effort\n') and '(effort max not offered; using high)' in answer,answer
+        keys(b'\x14');wait(effort=None)
+        print('PASS effort: model/list paged for the model\'s levels, the nearest sent with turn/start')
         keys(b'/model\r');s=wait(b'gpt-x-mini',mode='Model')
         assert {'gpt-x','gpt-x-mini'}<=set(s['menu']['rows']),s['menu']
         keys(b'\x1b');wait(mode='Insert')
         keys(b'\x03\x03');assert proc.wait(2)==0
-        assert fake('calls')==['hi','again','ask','ask','run','stale','unexpected','hang','expired','crash','badturn','final','badturn','first','next'],fake('calls')
-        assert fake('starts')==['app-server']*19 and len(fake('lists'))==1 and not (home/'fake.log').exists(),(fake('starts'),fake('fake.log'))
+        assert fake('calls')==['hi','again','ask','ask','run','stale','unexpected','hang','expired','crash','badturn','final','badturn','first','next','deep'],fake('calls')
+        assert fake('starts')==['app-server']*20 and len(fake('lists'))==1 and not (home/'fake.log').exists(),(fake('starts'),fake('fake.log'))
         print('PASS a new thread is pinned only after a turn stored its input: a failed turn/start leaves it unpinned')
     finally:
         if proc.poll() is None: proc.terminate();proc.wait(2)

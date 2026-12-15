@@ -5,29 +5,30 @@ use std::{
 };
 
 type Models = BTreeMap<String, Model>;
-#[derive(Deserialize)]
-struct Page {
-    data: Vec<Entry>,
-}
-#[derive(Deserialize)]
-struct Entry {
-    id: String,
-    context_length: Option<u32>,
-}
+/// An OpenAI-style `{"data":[{"id","context_length"}]}` list. Entries koyori
+/// can't use are left out rather than voiding the list (OpenRouter keeps
+/// adding new kinds of ID); an ID that carries the key voids all of it.
 fn decode(body: &[u8], key: Option<&Secret>) -> Option<Models> {
-    let page: Page = serde_json::from_slice(body).ok()?;
+    let page: Value = serde_json::from_slice(body).ok()?;
     let mut models = Models::new();
-    for entry in page.data {
-        if !identifier(&entry.id)
-            || key.is_some_and(|k| entry.id.contains(k.expose()))
-            || entry.context_length == Some(0)
-        {
+    for entry in page["data"].as_array()?.iter().take(5000) {
+        let Some(id) = entry["id"].as_str() else {
+            continue;
+        };
+        if key.is_some_and(|k| id.contains(k.expose())) {
             return None;
         }
+        if !model_id(id) {
+            continue;
+        }
+        let context = entry["context_length"]
+            .as_u64()
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|c| *c > 0);
         models.insert(
-            entry.id,
+            id.to_owned(),
             Model {
-                context: entry.context_length,
+                context,
                 ..Default::default()
             },
         );

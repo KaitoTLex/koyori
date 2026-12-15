@@ -16,6 +16,9 @@ pub struct Agent {
     /// Overrides the global `dangerously_skip_permissions` for this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dangerously_skip_permissions: Option<bool>,
+    /// Reasoning effort for this agent's threads: low, medium, high, xhigh or max.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub enabled: bool,
 }
@@ -30,6 +33,7 @@ pub fn provider(harness: &str) -> Option<Provider> {
         "claude" => Provider::Claude,
         "agy" => Provider::Agy,
         "codex" => Provider::Codex,
+        "dsh" => Provider::Dsh,
         "fake" => Provider::Fake,
         _ => return None,
     })
@@ -48,6 +52,7 @@ impl Agent {
             model: None,
             route: None,
             dangerously_skip_permissions: None,
+            effort: None,
             enabled: true,
         }
     }
@@ -61,7 +66,7 @@ impl Agent {
         );
         ensure!(
             provider(&self.harness).is_some(),
-            "agent {}: harness must be claude, codex, agy or fake",
+            "agent {}: harness must be claude, codex, agy, dsh or fake",
             self.name
         );
         provider::Options {
@@ -73,6 +78,13 @@ impl Agent {
         ensure!(
             self.route.is_none() || (self.harness == "claude" && self.model.is_some()),
             "agent {}: a route needs harness claude and a model",
+            self.name
+        );
+        ensure!(
+            self.effort
+                .as_deref()
+                .is_none_or(|e| wire::EFFORTS.contains(&e)),
+            "agent {}: effort must be low, medium, high, xhigh or max",
             self.name
         );
         Ok(())
@@ -116,13 +128,14 @@ impl Agent {
         provider::Gateway::select(cfg, self.route.as_deref()?, self.model.as_deref()?).ok()
     }
 }
-/// The configured roster, else one agent per installed harness.
+/// The configured roster, else one agent per installed harness; DeepSeek
+/// Harness comes last, so it runs new sessions when none of the others is there.
 pub fn roster(cfg: &config::Config) -> Vec<Agent> {
     if !cfg.agents.is_empty() {
         return cfg.agents.clone();
     }
     let mut out = vec![];
-    for name in ["claude", "codex", "agy"] {
+    for name in ["claude", "codex", "agy", "dsh"] {
         let configured = (name == "claude")
             .then_some(cfg.claude.path.as_deref())
             .flatten();

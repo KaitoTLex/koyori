@@ -59,6 +59,8 @@ def run(home, width, enhanced):
         keys('d', mode='Operator')
         keys('\x1b', mode='Edit')
         keys('A!', mode='Insert', draft_bytes=10)
+        # Esc leaves Insert for Normal on the prompt; Esc again goes to reading.
+        keys('\x1b', mode='Edit', draft_bytes=10)
         keys('\x1b', mode='Normal', turns=0)
         keys(' v', mode='Edit')
         keys('.', draft_bytes=11)

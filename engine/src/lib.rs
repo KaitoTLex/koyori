@@ -293,6 +293,19 @@ impl Store {
             )
             .optional()?)
     }
+    /// Take this thread out of its session: it is no longer restored or listed
+    /// and its name is free again; its history stays. False for a thread a
+    /// Neovim session is bound to, or one already archived.
+    pub fn archive(&mut self) -> Result<bool> {
+        ensure!(!self.live(), "thread is running");
+        let tx = self.db.transaction_with_behavior(Immediate)?;
+        let n = tx.execute(
+            "UPDATE threads SET session=session||'~'||substr(id,1,8) WHERE id=?1 AND epoch=?2 AND instr(session,'~')=0 AND NOT EXISTS(SELECT 1 FROM editor_sessions WHERE thread=?1)",
+            params![self.thread, self.epoch],
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
     pub fn set_meta(&mut self, body: &str) -> Result<()> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         ensure!(

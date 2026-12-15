@@ -3,7 +3,7 @@
 mod acp;
 mod codex;
 use super::*;
-pub use acp::identity as agy_identity;
+pub use acp::identity as acp_identity;
 use child::Pipes;
 pub use codex::identity as codex_identity;
 use serde_json::{Value as V, json};
@@ -58,6 +58,60 @@ pub struct Launch {
     pub plan: bool,
     /// The thread that dispatched this subagent, on its first turn.
     pub subagent: Option<usize>,
+    /// One of EFFORTS; None leaves it to the CLI.
+    pub effort: Option<String>,
+}
+/// Effort levels, lowest first, as Claude Code's `--effort` takes them. Codex
+/// and Antigravity get the nearest level the model offers.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The level after `now` (or before it): the CLI default, low … max, around.
+pub fn next_effort(now: Option<&str>, back: bool) -> Option<String> {
+    let all: Vec<Option<&str>> = std::iter::once(None)
+        .chain(EFFORTS.iter().map(|e| Some(*e)))
+        .collect();
+    let n = all.len();
+    let i = all.iter().position(|e| *e == now).unwrap_or(0);
+    all[(i + if back { n - 1 } else { 1 }) % n].map(str::to_owned)
+}
+/// Where an effort name sits on one scale, whatever a harness calls it.
+fn rank(name: &str) -> Option<u8> {
+    let key: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    Some(match key.as_str() {
+        "none" | "off" => 0,
+        "minimal" | "min" => 1,
+        "low" => 2,
+        "medium" | "med" => 3,
+        "high" => 4,
+        "xhigh" | "extrahigh" | "veryhigh" => 5,
+        "max" | "maximum" => 6,
+        _ => return None,
+    })
+}
+/// Of the levels a harness offers, (value, name) lowest first, the value
+/// nearest to `want`; a tie takes the lower level. Names it can't place are
+/// taken in order.
+pub(crate) fn nearest(want: &str, offered: &[(String, String)]) -> Option<String> {
+    let goal = rank(want)?;
+    let ranked: Vec<(&String, u8)> = offered
+        .iter()
+        .filter_map(|(value, name)| {
+            let first = name.split_whitespace().next().unwrap_or_default();
+            Some((
+                value,
+                rank(value).or_else(|| rank(name)).or_else(|| rank(first))?,
+            ))
+        })
+        .collect();
+    if let Some((value, _)) = ranked.iter().min_by_key(|(_, r)| (r.abs_diff(goal), *r)) {
+        return Some((*value).clone());
+    }
+    let i = EFFORTS.iter().position(|e| *e == want)?;
+    let n = offered.len();
+    (n > 0).then(|| offered[(i * (n - 1) + 2) / 4].0.clone())
 }
 /// Sent ahead of a Plan-lane prompt, never stored as the user's words.
 pub const PLAN_NOTE: &str = "[koyori plan mode] Investigate as needed, then reply with a concise numbered plan. Do not edit files or run commands that change anything: such requests are declined automatically.\n\n";
@@ -74,11 +128,16 @@ impl Launch {
         out.push_str(text);
         out
     }
-    pub(super) fn mode(&self) -> &'static str {
-        match (self.skip, self.plan) {
+    /// The route line's tail: the mode, then the effort when one was asked for.
+    pub(super) fn mode(&self) -> String {
+        let mode = match (self.skip, self.plan) {
             (_, true) => "plan",
             (true, _) => "skip permissions",
             _ => "manual",
+        };
+        match &self.effort {
+            Some(e) => format!("{mode} · {e} effort"),
+            None => mode.into(),
         }
     }
     /// Run in the thread's folder (the process cwd when unset).
@@ -185,6 +244,8 @@ pub struct Run {
     /// The harness's own subagents (Claude's Task tool): id, what, finished.
     pub natives: Vec<(String, String, bool)>,
     skip: bool,
+    /// Skipping prompts for an agent with no bypass mode: koyori allows for it.
+    auto: bool,
     plan: bool,
     pub requests: VecDeque<Request>,
     seen: HashSet<String>,
@@ -197,10 +258,17 @@ pub struct Run {
     ready: bool,
     partial: String,
     last: String,
+    /// Reasoning not yet recorded (its last line may be incomplete), and the
+    /// part of Claude's thinking block already streamed.
+    thought: String,
+    thinking: String,
     items: usize,
     acp: Option<acp::Acp>,
     codex: Option<codex::Codex>,
 }
+/// Answer lines holding the agent's reasoning start with this; the transcript
+/// shows them apart from text and tool calls.
+pub const THOUGHT: &str = "\u{2234} ";
 fn contains_key(v: &V, key: &str) -> bool {
     match v {
         V::String(s) => s.contains(key),
@@ -328,6 +396,9 @@ impl Run {
         } else if let Some(m) = &o.model {
             cmd.arg("--model").arg(m);
         }
+        if let Some(e) = launch.effort.as_deref().filter(|e| EFFORTS.contains(e)) {
+            cmd.arg("--effort").arg(e);
+        }
         if let Some(s) = &native {
             cmd.arg("--resume").arg(id(&json!(s))?);
         }
@@ -351,6 +422,7 @@ impl Run {
             stats: Stats::default(),
             natives: vec![],
             skip: launch.skip && !launch.plan,
+            auto: false,
             plan: launch.plan,
             io,
             key,
@@ -360,6 +432,8 @@ impl Run {
             ready: false,
             partial: String::new(),
             last: String::new(),
+            thought: String::new(),
+            thinking: String::new(),
             items: 0,
             requests: Default::default(),
             seen: Default::default(),
@@ -402,6 +476,18 @@ impl Run {
             let (id, what) = (r.id.clone(), r.summary());
             self.answer(&id, false)?;
             db.record("approval", &format!("\nDeclined in plan mode · {what}\n"))?;
+        }
+        // Skipping prompts: what the gates let through is allowed at once.
+        while self.auto
+            && !done
+            && let Some(r) = self.requests.front().filter(|r| r.allow)
+        {
+            let id = r.id.clone();
+            self.answer(&id, true)?;
+            db.record(
+                "approval",
+                &format!("\nAllowed once {id} · skipping prompts\n"),
+            )?;
         }
         Ok(done)
     }
@@ -462,16 +548,31 @@ impl Run {
                     "Claude stream error"
                 );
             }
+            if kind == "stream_event" && v["event"]["delta"]["type"] == "thinking_delta" {
+                let text = v["event"]["delta"]["thinking"]
+                    .as_str()
+                    .context("invalid thinking")?;
+                if !chunk.is_empty() {
+                    self.emit(db, "item.delta", &chunk)?;
+                    chunk.clear()
+                }
+                self.thought.push_str(text);
+                self.thinking.push_str(text);
+                ensure!(self.thinking.len() <= 262144, "answer limit");
+                continue;
+            }
             if kind == "stream_event" && v["event"]["delta"]["type"] == "text_delta" {
                 let text = v["event"]["delta"]["text"]
                     .as_str()
                     .context("invalid text")?;
+                self.think(db, true)?;
                 chunk.push_str(text);
                 self.partial.push_str(text);
                 self.stats.stream(text);
                 ensure!(self.partial.len() <= 262144, "answer limit");
                 continue;
             }
+            self.think(db, true)?;
             if !chunk.is_empty() {
                 self.emit(db, "item.delta", &chunk)?;
                 chunk.clear()
@@ -537,6 +638,18 @@ impl Run {
                         match b["type"].as_str() {
                             Some("text") if kind == "assistant" => {
                                 full.push_str(b["text"].as_str().context("invalid text")?)
+                            }
+                            // What the deltas did not already carry.
+                            Some("thinking") if kind == "assistant" => {
+                                let all = b["thinking"].as_str().unwrap_or_default();
+                                let streamed = std::mem::take(&mut self.thinking);
+                                let rest = match all.strip_prefix(streamed.as_str()) {
+                                    Some(rest) => rest,
+                                    None if streamed.is_empty() => all,
+                                    None => "",
+                                };
+                                self.thought.push_str(rest);
+                                self.think(db, true)?;
                             }
                             Some("tool_use") if kind == "assistant" => {
                                 let name = id(&b["name"])?;
@@ -677,6 +790,7 @@ impl Run {
                 _ => anyhow::bail!("unsupported Claude protocol"),
             }
         }
+        self.think(db, false)?;
         if !chunk.is_empty() {
             self.emit(db, "item.delta", &chunk)?
         }
@@ -726,6 +840,32 @@ impl Run {
         self.last = full;
         Ok(())
     }
+    /// Record buffered reasoning: whole lines, or all of it when `end` is set,
+    /// as `∴ ` lines after a blank line. Callers flush reasoning before text
+    /// or a tool line and text before reasoning, so the order holds.
+    fn think(&mut self, db: &mut Store, end: bool) -> Result<()> {
+        let cut = if end {
+            self.thought.len()
+        } else {
+            self.thought.rfind('\n').map_or(0, |i| i + 1)
+        };
+        if cut == 0 {
+            return Ok(());
+        }
+        let lines: String = self.thought[..cut]
+            .lines()
+            .map(|l| l.trim_end().replace("**", ""))
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| format!("{THOUGHT}{}\n", oneline(&l, 4000)))
+            .collect();
+        self.thought.drain(..cut);
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let answer = &db.history().last().context("no turn")?.answer;
+        let lead = if answer.ends_with('\n') { "\n" } else { "\n\n" };
+        self.emit(db, "item.delta", &format!("{lead}{lines}"))
+    }
     fn emit(&mut self, db: &mut Store, kind: &str, text: &str) -> Result<()> {
         self.items += 1;
         ensure!(
@@ -733,5 +873,58 @@ impl Run {
             "answer limit"
         );
         db.record(kind, text)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn levels(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|n| (n.to_lowercase(), (*n).to_owned()))
+            .collect()
+    }
+    #[test]
+    fn effort_cycles_through_the_default() {
+        let mut at = None;
+        let mut seen = vec![];
+        for _ in 0..6 {
+            at = next_effort(at.as_deref(), false);
+            seen.push(at.clone().unwrap_or_default());
+        }
+        assert_eq!(seen, ["low", "medium", "high", "xhigh", "max", ""]);
+        assert_eq!(next_effort(None, true).as_deref(), Some("max"));
+        assert_eq!(next_effort(Some("low"), true), None);
+        assert_eq!(next_effort(Some("bogus"), false).as_deref(), Some("low"));
+    }
+    #[test]
+    fn nearest_offered_effort() {
+        let codex = levels(&["minimal", "low", "medium", "high", "xhigh"]);
+        assert_eq!(nearest("max", &codex).as_deref(), Some("xhigh"));
+        assert_eq!(nearest("medium", &codex).as_deref(), Some("medium"));
+        let gemini = levels(&["Low", "High"]);
+        assert_eq!(nearest("xhigh", &gemini).as_deref(), Some("high"));
+        // A tie goes to the lower level.
+        assert_eq!(nearest("medium", &gemini).as_deref(), Some("low"));
+        // Names it can't place go by position, lowest first.
+        let odd = vec![
+            ("t1".to_owned(), "Fast".to_owned()),
+            ("t2".to_owned(), "Deep".to_owned()),
+            ("t3".to_owned(), "Deepest".to_owned()),
+        ];
+        assert_eq!(nearest("low", &odd).as_deref(), Some("t1"));
+        assert_eq!(nearest("high", &odd).as_deref(), Some("t2"));
+        assert_eq!(nearest("max", &odd).as_deref(), Some("t3"));
+        let named = vec![("v2".to_owned(), "High (slower)".to_owned())];
+        assert_eq!(nearest("low", &named).as_deref(), Some("v2"));
+        assert_eq!(nearest("high", &[]), None);
+    }
+    #[test]
+    fn route_line_names_the_effort() {
+        let mut launch = Launch::default();
+        assert_eq!(launch.mode(), "manual");
+        launch.effort = Some("high".into());
+        launch.plan = true;
+        assert_eq!(launch.mode(), "plan · high effort");
     }
 }

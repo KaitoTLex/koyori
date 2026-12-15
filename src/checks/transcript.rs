@@ -135,3 +135,53 @@ fn transcript_cells() {
     }
     assert!(errors.is_empty(), "{errors:?}");
 }
+#[test]
+fn reasoning_tools_and_text_apart() {
+    let t = turn(
+        "claude · opus · manual\n\n\u{2234} check the parser\n\n\u{2234} then the tests\n\nTool Read src/parser.rs t1\n\nTool t1 done\n\n\u{2234} looks fine\nThe parser is fine.",
+    );
+    let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    let mut app = App::default();
+    let rows = paint(&mut term, &mut app, std::slice::from_ref(&t), false);
+    println!("{}", rows.join("\n"));
+    let at = |needle: &str| {
+        rows.iter()
+            .enumerate()
+            .find_map(|(y, s)| {
+                s.find(needle)
+                    .map(|i| (s[..i].chars().count() as u16, y as u16))
+            })
+            .unwrap_or_else(|| panic!("{needle} missing"))
+    };
+    let cell = |needle: &str| term.backend().buffer()[at(needle)].clone();
+    // One reasoning block per run of lines: its first row carries the diamond.
+    assert_eq!(
+        rows.iter().filter(|r| r.contains('◇')).count(),
+        2,
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.ends_with("┊   then the tests")),
+        "{rows:?}"
+    );
+    for (needle, role, attr) in [
+        ("┊", 3, Modifier::empty()),
+        ("◇", 6, Modifier::empty()),
+        ("check the parser", 4, Modifier::ITALIC),
+        ("✓", 11, Modifier::empty()),
+        ("Read", 14, Modifier::BOLD),
+        ("src/parser.rs", 6, Modifier::empty()),
+        ("The parser is fine", 5, Modifier::empty()),
+    ] {
+        let c = cell(needle);
+        assert!(
+            c.fg == Color::Indexed(role) && c.modifier.contains(attr),
+            "{needle}: {:?} {:?}",
+            c.fg,
+            c.modifier
+        );
+    }
+    // Text after reasoning starts its own paragraph.
+    let (_, text) = at("The parser is fine");
+    assert!(rows[text as usize - 1].is_empty(), "{rows:?}");
+}

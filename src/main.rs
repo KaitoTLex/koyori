@@ -1,4 +1,5 @@
 mod agents;
+mod art;
 mod bridge;
 mod catalog;
 #[cfg(test)]
@@ -40,12 +41,12 @@ macro_rules! actions {($($variant:ident=>$name:literal),*)=>{
 const ACTIONS:&[&str]=&[$($name),*];
 impl Action{fn name(self)->&'static str{match self{$(Self::$variant=>$name),*}}
 fn query(self)->bool{matches!(self,Self::Hello|Self::Status|Self::Actions)}}
-fn lookup(name:&str)->Result<Action>{match name{"docs"=>Ok(Action::ToggleDocs),"subagent"|"spawn"=>Ok(Action::Dispatch),"worktrees"=>Ok(Action::Projects),"model"|"models"=>Ok(Action::PickHarness),"new"=>Ok(Action::NewTab),"exit"=>Ok(Action::Quit),"editor"=>Ok(Action::EditPrompt),"next"=>Ok(Action::NextTab),"previous"|"prev"=>Ok(Action::PrevTab),$($name=>Ok(Action::$variant),)*_=>anyhow::bail!("Unknown command · ctrl+p lists them")}}
+fn lookup(name:&str)->Result<Action>{match name{"q"|"q!"|"qa"|"qa!"|"quit!"=>Ok(Action::Quit),"docs"=>Ok(Action::ToggleDocs),"subagent"|"spawn"=>Ok(Action::Dispatch),"worktrees"=>Ok(Action::Projects),"model"|"models"=>Ok(Action::PickHarness),"new"=>Ok(Action::NewTab),"exit"=>Ok(Action::Quit),"editor"=>Ok(Action::EditPrompt),"next"=>Ok(Action::NextTab),"previous"|"prev"=>Ok(Action::PrevTab),$($name=>Ok(Action::$variant),)*_=>anyhow::bail!("Unknown command · ctrl+p lists them")}}
 }}
 actions!(Hello=>"hello",Actions=>"actions",Status=>"status",Compose=>"compose",Append=>"append",OpenLine=>"open-line",Newline=>"newline",Send=>"send",Command=>"command",Help=>"help",Interrupt=>"interrupt",Quit=>"quit",Top=>"top",Bottom=>"bottom",Up=>"up",Down=>"down",Edit=>"edit-normal",Redo=>"edit-redo",PickHarness=>"harness",ReviewRequest=>"review",Projects=>"projects",Diff=>"diff",Worktree=>"worktree",Recover=>"recover",Files=>"files",Terminal=>"terminal",Todos=>"todos",Activity=>"activity",Inbox=>"inbox",Dequeue=>"dequeue",ToggleDocs=>"toggle-docs",
 Handoff=>"handoff",NewTab=>"new-thread",NextTab=>"next-tab",PrevTab=>"previous-tab",LeftPane=>"focus-left",RightPane=>"focus-right",Above=>"focus-up",Below=>"focus-down",Vertical=>"vsplit",Horizontal=>"split",CloseView=>"close-view",Equal=>"equalize",
 Commands=>"commands",Connect=>"connect",EditPrompt=>"edit-prompt",PageDown=>"page-down",PageUp=>"page-up",Trust=>"trust",
-Agents=>"agents",Dispatch=>"dispatch",Permissions=>"permissions",ClearInbox=>"clear",Project=>"project",PaneLeft=>"pane-left",PaneRight=>"pane-right",PaneUp=>"pane-up",PaneDown=>"pane-down",Sidebar=>"sidebar",NextLane=>"next-lane",PrevLane=>"previous-lane",BuildLane=>"build",PlanLane=>"plan");
+Agents=>"agents",Dispatch=>"dispatch",Permissions=>"permissions",ClearInbox=>"clear",Project=>"project",PaneLeft=>"pane-left",PaneRight=>"pane-right",PaneUp=>"pane-up",PaneDown=>"pane-down",Sidebar=>"sidebar",NextLane=>"next-lane",PrevLane=>"previous-lane",BuildLane=>"build",PlanLane=>"plan",Nuke=>"nuke",Effort=>"effort");
 mod files;
 mod gates;
 mod harness;
@@ -55,7 +56,7 @@ mod pane;
 #[derive(Parser)]
 #[command(
     version,
-    about = "koyori · drives the agent CLIs you already have (Claude Code, Codex and Antigravity, found automatically)"
+    about = "koyori · drives the agent CLIs you already have (Claude Code, Codex, Antigravity and DeepSeek Harness, found automatically)"
 )]
 struct Cli {
     /// Open this project directory (one per instance)
@@ -107,7 +108,7 @@ enum HarnessCmd {
 enum Cmd {
     /// Inspect decoded keys without starting a session
     Keys,
-    /// Find or install harness CLIs (claude, agy, codex, opencode)
+    /// Find or install harness CLIs (claude, agy, codex, dsh, opencode)
     Harness {
         #[command(subcommand)]
         cmd: Option<HarnessCmd>,
@@ -353,7 +354,7 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
             || match cli.harness.unwrap_or_default() {
                 Provider::Fake => true,
                 Provider::Claude => cli.trust_workspace,
-                Provider::Agy | Provider::Codex => false,
+                Provider::Agy | Provider::Codex | Provider::Dsh => false,
             },
         "editor sessions run Fake, or Claude with --trust-workspace"
     );
@@ -519,6 +520,7 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
         gateway: gateway.clone(),
         options,
         embedded: env::var_os("NVIM").is_some(),
+        in_vim: config::inside_vim(),
         bridge: bridge::Bridge::new(token),
         state: state.clone(),
         project: cwd.clone(),
@@ -582,7 +584,8 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
     let mut focused = true;
     while !app.exit {
         let now = Instant::now();
-        if now >= reload {
+        // The Agents screen's own writes apply before the next key, not up to 200 ms later.
+        if std::mem::take(&mut app.reload) || now >= reload {
             reload = now + Duration::from_millis(200);
             match config::load() {
                 Ok(mut candidate) => {
@@ -600,7 +603,7 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
                 Err(e) => {
                     app.config_error = e.to_string();
                     if cfg.keys.is_empty() {
-                        cfg = config::defaults()?
+                        cfg = config::fallback()?
                     }
                     dirty = true
                 }
@@ -720,7 +723,8 @@ async fn run(token: Option<String>, cli: Cli, named: Option<(bool, String)>) -> 
                 interrupt = signal(SignalKind::interrupt())?;
                 break;
             }
-            if app.exit {
+            // Keys after a config write wait for the reload at the loop's top.
+            if app.exit || app.reload {
                 break;
             }
         }

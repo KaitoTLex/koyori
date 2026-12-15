@@ -24,13 +24,17 @@ struct Info {
     harness: &'static str,
     model: String,
     plan: bool,
+    effort: String,
     usage: String,
 }
 /// Answer lines written by the adapters rather than the model.
 enum Marker<'a> {
-    Route(&'static str, &'a str, bool),
+    /// Harness, model, plan lane, effort ("" for the CLI's own).
+    Route(&'static str, &'a str, bool, &'a str),
     Tool(&'a str, &'a str),
     Done(&'a str, bool),
+    /// A line of the agent's reasoning.
+    Thought(&'a str),
     Approval(&'a str),
     Outcome(&'a str, bool),
     Usage(&'a str),
@@ -41,13 +45,30 @@ fn marker(line: &str) -> Option<Marker<'_>> {
         ("claude · ", "Claude Code"),
         ("agy · ", "Antigravity"),
         ("codex · ", "Codex"),
+        ("dsh · ", "DeepSeek Harness"),
     ] {
-        if let Some(rest) = line.strip_prefix(prefix)
-            && let Some((model, mode)) = rest.rsplit_once(" · ")
+        let Some(rest) = line.strip_prefix(prefix) else {
+            continue;
+        };
+        // An effort, when one was asked for, follows the mode.
+        let (rest, effort) = match rest.rsplit_once(" · ") {
+            Some((head, tail))
+                if tail
+                    .strip_suffix(" effort")
+                    .is_some_and(|e| wire::EFFORTS.contains(&e)) =>
+            {
+                (head, tail.strip_suffix(" effort").unwrap_or_default())
+            }
+            _ => (rest, ""),
+        };
+        if let Some((model, mode)) = rest.rsplit_once(" · ")
             && matches!(mode, "manual" | "skip permissions" | "plan")
         {
-            return Some(Marker::Route(label, model, mode == "plan"));
+            return Some(Marker::Route(label, model, mode == "plan", effort));
         }
+    }
+    if let Some(rest) = line.strip_prefix(wire::THOUGHT) {
+        return Some(Marker::Thought(rest));
     }
     if let Some(rest) = line.strip_prefix("Tool ") {
         let (head, last) = rest.rsplit_once(' ').unwrap_or((rest, ""));
@@ -79,7 +100,13 @@ fn marker(line: &str) -> Option<Marker<'_>> {
     {
         return Some(Marker::Usage(line));
     }
-    for label in ["Claude Code: ", "Antigravity: ", "Codex: ", "Fake: "] {
+    for label in [
+        "Claude Code: ",
+        "Antigravity: ",
+        "Codex: ",
+        "DeepSeek Harness: ",
+        "Fake: ",
+    ] {
         if let Some(rest) = line.strip_prefix(label) {
             return Some(Marker::Error(rest));
         }
@@ -90,6 +117,10 @@ const INDENT: usize = 3;
 /// A tool row: indent, status mark, name, target.
 fn tool(line: &Line) -> bool {
     line.spans.len() >= 3 && matches!(line.spans[1].content.as_ref(), "⋯ " | "✓ " | "✗ ")
+}
+/// A reasoning row: indent, dotted bar, mark, text.
+fn thought(line: &Line) -> bool {
+    line.spans.len() >= 3 && line.spans[1].content == "┊ "
 }
 fn blank(line: &Line) -> bool {
     line.spans.iter().all(|s| s.content.trim().is_empty())
@@ -126,6 +157,12 @@ impl View {
         ];
         if !self.info.model.is_empty() {
             spans.push(Span::styled(format!(" · {}", self.info.model), role(4)));
+        }
+        if !self.info.effort.is_empty() {
+            spans.push(Span::styled(
+                format!(" · {} effort", self.info.effort),
+                role(theme::SECONDARY),
+            ));
         }
         if !self.info.usage.is_empty() {
             spans.push(Span::styled(format!(" · {}", self.info.usage), role(4)));
@@ -176,10 +213,11 @@ impl View {
             return;
         }
         match marker(raw) {
-            Some(Marker::Route(h, model, plan)) => {
+            Some(Marker::Route(h, model, plan, effort)) => {
                 self.info.harness = h;
                 self.info.model = model.to_owned();
                 self.info.plan = plan;
+                self.info.effort = effort.to_owned();
                 self.paint(p);
             }
             Some(Marker::Tool(what, id)) => {
@@ -197,12 +235,36 @@ impl View {
                 if !id.is_empty() {
                     self.tools.insert(id.to_owned(), self.rows.lines.len());
                 }
+                // Tools in Koyori's purple, their targets in her light pink.
                 self.rows.push(Line::from(vec![
                     pad,
-                    Span::styled("⋯ ", role(4)),
+                    Span::styled("⋯ ", role(theme::PRIMARY)),
                     Span::styled(clean(name), role(theme::SECONDARY).bold()),
-                    Span::styled(format!(" {}", clean(target)), role(4)),
+                    Span::styled(format!(" {}", clean(target)), role(6)),
                 ]));
+            }
+            Some(Marker::Thought(text)) => {
+                // Reasoning: a dotted plum bar, a pink diamond opening the block,
+                // lavender italics; one block however it was recorded.
+                let n = self.rows.lines.len();
+                if n >= 2
+                    && n > self.block.1
+                    && blank(&self.rows.lines[n - 1])
+                    && thought(&self.rows.lines[n - 2])
+                {
+                    self.rows.lines.pop();
+                    self.rows.positions.pop();
+                }
+                let first = !self.rows.lines.last().is_some_and(thought);
+                let rows = ui::rows(&clean(text), width.saturating_sub(INDENT + 4).max(8) as u16);
+                for (i, row) in rows.into_iter().enumerate() {
+                    self.rows.push(Line::from(vec![
+                        pad.clone(),
+                        Span::styled("┊ ", role(3)),
+                        Span::styled(if first && i == 0 { "◇ " } else { "  " }, role(6)),
+                        Span::styled(row, role(4).italic()),
+                    ]));
+                }
             }
             Some(Marker::Done(id, failed)) => {
                 if let Some(line) = self.tools.get(id).and_then(|i| self.rows.lines.get_mut(*i))
@@ -245,7 +307,13 @@ impl View {
             None if raw.trim().is_empty()
                 && self.rows.lines.last().is_some_and(|l| blank(l))
                 && self.rows.lines.len() > self.block.1 + 1 => {}
-            None => self.rows.message(raw, width - INDENT, INDENT, p, fence),
+            None => {
+                // Text after reasoning starts a paragraph of its own.
+                if !raw.trim().is_empty() && self.rows.lines.last().is_some_and(thought) {
+                    self.rows.push(Line::default());
+                }
+                self.rows.message(raw, width - INDENT, INDENT, p, fence)
+            }
         }
     }
     fn update(&mut self, h: &[engine::Turn], w: u16, p: &theme::Palette) {
@@ -329,5 +397,31 @@ impl View {
             .take(room)
             .cloned()
             .collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn route_lines() {
+        let Some(Marker::Route(h, model, plan, effort)) = marker("claude · opus · manual") else {
+            panic!("no route");
+        };
+        assert_eq!((h, model, plan, effort), ("Claude Code", "opus", false, ""));
+        let Some(Marker::Route(h, model, plan, effort)) =
+            marker("codex · gpt · 5 · plan · xhigh effort")
+        else {
+            panic!("no route");
+        };
+        assert_eq!(
+            (h, model, plan, effort),
+            ("Codex", "gpt · 5", true, "xhigh")
+        );
+        assert!(marker("agy · default · manual · huge effort").is_none());
+        assert!(matches!(
+            marker("\u{2234} check the tests"),
+            Some(Marker::Thought("check the tests"))
+        ));
+        assert!(marker("claude · said · something").is_none());
     }
 }

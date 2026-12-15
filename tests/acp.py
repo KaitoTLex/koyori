@@ -14,6 +14,9 @@ def read():
     v=json.loads(line);assert v.pop('jsonrpc')=='2.0',v
     return v
 def update(**u):send(method='session/update',params=dict(sessionId='s1',update=u))
+# A thinking level koyori maps its effort onto: only low and high.
+OPTIONS=[dict(id='mode',name='Mode',category='mode',type='select',currentValue='ask',options=[dict(value='ask',name='Ask')]),
+    dict(id='think',name='Thinking',category='thought_level',type='select',currentValue='low',options=[dict(value='low',name='Low'),dict(value='high',name='High')])]
 # koyori offers its own MCP server (the delegate tool) and nothing else.
 def servers(s):
     (k,)=s
@@ -34,12 +37,17 @@ def main():
         return
     if how=='session/new':
         assert servers(q['params'].pop('mcpServers')) and q['params']==dict(cwd=cwd),q
-        send(id=q['id'],result=dict(sessionId='s1'))
+        send(id=q['id'],result=dict(sessionId='s1',configOptions=OPTIONS))
     else:
         assert how=='session/load' and servers(q['params'].pop('mcpServers')) and q['params']==dict(sessionId='s1',cwd=cwd),q
         update(sessionUpdate='agent_message_chunk',content=dict(type='text',text='REPLAYED'))
-        send(id=q['id'],result=None)
+        send(id=q['id'],result=dict(configOptions=OPTIONS))
     q=read();rid=q['id']
+    if q['method']=='session/set_config_option':
+        assert q['params']==dict(sessionId='s1',configId='think',value=q['params']['value']),q
+        log('efforts',q['params']['value'])
+        send(id=rid,result=dict(configOptions=OPTIONS))
+        q=read();rid=q['id']
     assert q['method']=='session/prompt' and q['params']['sessionId']=='s1' and len(q['params']['prompt'])==1,q
     block=q['params']['prompt'][0];text=block['text'];assert block['type']=='text',block
     log('calls',text);log('sessions',how)
@@ -63,6 +71,7 @@ def main():
         time.sleep(30)
     elif text=='autherr':send(id=rid,error=dict(code=-32000,message='Authentication required'))
     else:
+        update(sessionUpdate='agent_thought_chunk',content=dict(type='text',text='Read foo first'))
         update(sessionUpdate='agent_message_chunk',content=dict(type='text',text='Hello '))
         update(sessionUpdate='agent_message_chunk',content=dict(type='text',text='world'))
         update(sessionUpdate='plan',entries=[dict(content='Look',priority='high',status='in_progress')])
@@ -134,6 +143,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         def turns(): return db.execute('select prompt,answer,state from turns order by ordinal').fetchall()
         [(prompt,answer,state)]=turns()
         assert answer.startswith('agy · ') and 'Hello world' in answer and 'Read foo.rs' in answer and 't1 done' in answer,answer
+        assert '\n\u2234 Read foo first\nHello world' in answer,answer
         assert db.execute("select title,state from cards where kind='Plan'").fetchall()==[('Look','in_progress')]
         assert fake('calls')==['hi'] and fake('sessions')==['session/new'],fake('calls')
         print('PASS auto-detected agy, trust asked once, new session, streamed text, tool and plan mirrored')
@@ -175,6 +185,13 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         assert fake('calls')==['hi','ask','ask','fs','hang','autherr','again'],fake('calls')
         assert fake('sessions')==['session/new']+['session/load']*6,fake('sessions')
         print('PASS reopen remembers trust and turns, resumes with session/load')
+        keys(b'\x14'*5);wait(effort='max')
+        keys(b'deep\r');wait(turns=8,last='completed')
+        assert fake('efforts')==['high'],fake('efforts')
+        prompt,answer,state=turns()[-1]
+        assert answer.startswith('agy \u00b7 default \u00b7 manual \u00b7 max effort\n') and '(effort max not offered; using high)' in answer and 'Hello world' in answer,answer
+        keys(b'\x14');wait(effort=None)
+        print('PASS effort: the nearest thinking level is set before the prompt, and noted')
         keys(b'/model\r');s=wait(b'Google login',mode='Model')
         s=wait(b'gem-flash',mode='Model')
         assert {'gem-pro','gem-flash'}<=set(s['menu']['rows']),s['menu']
@@ -183,7 +200,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
         keys(b'fake');wait(mode='Model',menu=dict(filter='fake',selected='Fake',rows=['Fake']))
         keys(b'\r');wait(route='fake',mode='Insert')
         keys(b'\x03\x03');assert proc.wait(2)==0
-        assert fake('starts')==['acp --disable-telemetry']*(7+len(fake('lists'))) and len(fake('lists'))==1 and not (home/'fake.log').exists(),(fake('starts'),fake('fake.log'))
+        assert fake('starts')==['acp --disable-telemetry']*(8+len(fake('lists'))) and len(fake('lists'))==1 and not (home/'fake.log').exists(),(fake('starts'),fake('fake.log'))
         print('PASS model menu lists Antigravity, switch to Fake, Ctrl-C twice quits')
     finally:
         if proc.poll() is None: proc.terminate();proc.wait(2)

@@ -57,6 +57,7 @@ assert 'secret' not in os.environ
 assert '-p' in a and a.count('stream-json')==2 and '--include-partial-messages' in a
 assert a[a.index('--permission-mode')+1]=='manual'
 assert a[a.index('--permission-prompt-tool')+1]=='stdio'
+with open('efforts','a') as f: print(a[a.index('--effort')+1] if '--effort' in a else '-',file=f)
 def send(**d): print(json.dumps(d),flush=True)
 q=json.loads(input()); text=q['message']['content']
 assert q['type']=='user' and q['message']['role']=='user'
@@ -77,8 +78,14 @@ if text=='hang':
     if not os.fork():
         os.setsid();Path('pid').write_text(str(os.getpid()))
     time.sleep(20)
+thinking=[]
+if text=='first':
+    # Thinking streams before the text, then arrives whole in the message.
+    for part in ('weigh it\n','then act'):
+        send(type='stream_event',event=dict(type='content_block_delta',index=0,delta=dict(type='thinking_delta',thinking=part)))
+    thinking=[dict(type='thinking',thinking='weigh it\nthen act',signature='sig')]
 send(type='stream_event',event=dict(type='content_block_delta',delta=dict(type='text_delta',text='streamed')))
-send(type='assistant',message=dict(content=[dict(type='text',text='streamed'),dict(type='tool_use',name='Read',id='u1',input={})]))
+send(type='assistant',message=dict(content=thinking+[dict(type='text',text='streamed'),dict(type='tool_use',name='Read',id='u1',input={})]))
 send(type='user',message=dict(content=[dict(type='tool_result',tool_use_id='u1')]))
 if text in ('review','allow','duplicate','cancel'):
     data={'file_path':'abc','note':'Z'*1800+'TAILMARK'}
@@ -103,6 +110,7 @@ send(type='result',session_id='sid',subtype='success',result='streamed',usage=di
         db=sqlite3.connect(home/'.local/state/koyori/state.db')
         prompt,answer=db.execute('select prompt,answer from turns').fetchone()
         assert prompt=='first' and answer.count('streamed')==1 and 'Read' in answer and 'u1 done' in answer and '4 in / 8 out' in answer,answer
+        assert answer.count('\u2234 weigh it\n\u2234 then act\n')==1 and answer.index('then act')<answer.index('streamed'),answer
         for n,p in enumerate(['bad','big','lost','unsafe'],2):
             keys(p.encode()+b'\r');wait(turns=n,last='failed')
         keys(b'hang\r');wait(turns=6,running=True)
@@ -138,6 +146,24 @@ send(type='result',session_id='sid',subtype='success',result='streamed',usage=di
         assert b'sensitive' not in output
         print('PASS permission drift session mismatch oversized card stream error')
         keys(b'\x18q');assert proc.wait(2)==0
+        # Effort: Ctrl-T steps it, Claude gets --effort, the route line names it; /effort resets it.
+        env['KOYORI_SESSION']='effort'
+        proc=start('claude',160);wait(route='claude',turns=0,effort=None)
+        keys(b'\x14\x14');wait(effort='medium')
+        keys(b'first\r');wait(turns=1,last='completed')
+        assert (home/'efforts').read_text().splitlines()[-1]=='medium'
+        answer=db.execute("select answer from turns where prompt='first' order by rowid desc").fetchone()[0]
+        assert answer.startswith('claude \u00b7 CLI default \u00b7 manual \u00b7 medium effort\n') and answer.count('streamed')==1,answer
+        efforts=['default','low','medium','high','xhigh','max']
+        keys(b'/effort\r');wait(mode='Effort',menu=dict(filter='',selected='medium',rows=efforts))
+        keys(b'\x1b[A\x1b[A');wait(mode='Effort',menu=dict(filter='',selected='default',rows=efforts))
+        keys(b'\r');wait(mode='Insert',effort=None)
+        keys(b'plain\r');wait(turns=2,last='completed')
+        assert (home/'efforts').read_text().splitlines()[-1]=='-'
+        answer=db.execute("select answer from turns where prompt='plain'").fetchone()[0]
+        assert answer.startswith('claude \u00b7 CLI default \u00b7 manual\n'),answer
+        keys(b'\x18q');assert proc.wait(2)==0
+        print('PASS effort: ctrl+t and /effort, --effort only when set, named on the route line')
     finally:
         if proc.poll() is None: proc.terminate();proc.wait(2)
     env.update(KOYORI_CONFIG=str(home/'routes.toml'),SELECTED='synthetic-only',ANTHROPIC_API_KEY='decoy',CLAUDE_CODE_OAUTH_TOKEN='decoy')

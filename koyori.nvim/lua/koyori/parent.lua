@@ -17,6 +17,12 @@ local function show(t)
       t.term:open(); t.win=t.term.window; t.buf=t.term.bufnr
     else t.win=api.nvim_open_win(t.buf,true,dimensions()) end
   end
+  -- koyori edits its prompt with Vim keys, so Esc must reach it even where a
+  -- terminal <Esc> mapping leaves Terminal mode; Ctrl-\ Ctrl-N still does.
+  if t.esc~=t.buf then
+    t.esc=t.buf
+    vim.keymap.set('t','<Esc>','<Esc>',{buffer=t.buf,desc='koyori: Esc for the prompt'})
+  end
   api.nvim_set_current_win(t.win)
   vim.cmd.startinsert()
 end

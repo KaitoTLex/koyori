@@ -12,7 +12,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         if code == 302: self.send_header('Location','/forbidden')
         self.end_headers()
-        body = {'data':[{'id':'listed','context_length':8192},{'id':'manual','context_length':12}], 'message':key}
+        body = {'data':[{'id':'listed','context_length':8192},{'id':'manual','context_length':12},
+            {'id':'~vendor/model-latest','context_length':0},{'id':'not a model'},{'context_length':5}], 'message':key}
         if self.path.startswith('/echo'): body['data'].append({'id':'leak-'+key})
         if self.path.startswith('/wrong'): body = {'error':key}
         try: self.wfile.write(json.dumps(body).encode())
@@ -39,6 +40,9 @@ context=131072
     ok=run('ok',auth+"\nhealth_path='health'")
     assert sorted(seen)==[('/ok/'+p,'Bearer '+key) for p in ['health','models']]
     assert ok['models']['listed']['context']==8192 and ok['models']['manual']['context']==131072
+    # Unusable entries are skipped, not fatal; OpenRouter's ~ aliases are models.
+    assert ok['catalog']['status']=='ok' and ok['models']['~vendor/model-latest']['context'] is None
+    assert sorted(ok['models'])==['listed','manual','~vendor/model-latest'],ok['models']
     assert ok['catalog']['auth']=='unknown' and ok['health']['status']=='ok'
     print('fixture doctor:',json.dumps(ok))
     assert run('redirect',"health_path='health'")['health']['status']=='redirect'

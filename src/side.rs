@@ -317,6 +317,13 @@ pub fn draw_left(
         ));
     }
     lines.push((Line::default(), None));
+    lines.push((
+        Line::from(vec![
+            Span::styled("Recents", style(theme::PRIMARY).bold()),
+            Span::styled(format!(" · {}", threads.len()), style(4)),
+        ]),
+        None,
+    ));
     let order = tree(threads);
     let projects: Vec<PathBuf> = {
         let mut seen: Vec<PathBuf> = vec![];
@@ -384,7 +391,16 @@ pub fn draw_left(
     }
     side.targets = lines.iter().filter_map(|l| l.1.clone()).collect();
     side.cursor = side.cursor.min(side.targets.len().saturating_sub(1));
-    let room = usize::from(area.height.saturating_sub(if focused { 3 } else { 2 }));
+    let keys: &[&str] = if focused {
+        &[
+            "enter open  p paste result",
+            "x stop  d dismiss  esc back",
+            "X clear the whole pane",
+        ]
+    } else {
+        &["space h focus"]
+    };
+    let room = usize::from(area.height.saturating_sub(keys.len() as u16 + 1));
     let selected_line = lines
         .iter()
         .enumerate()
@@ -400,11 +416,6 @@ pub fn draw_left(
         }
         f.render_widget(line, r);
     }
-    let keys: &[&str] = if focused {
-        &["enter open  p paste result", "x stop  d dismiss  esc back"]
-    } else {
-        &["space h focus"]
-    };
     for (i, k) in keys.iter().enumerate() {
         f.render_widget(
             ui::hint(k, p, None),
@@ -460,6 +471,22 @@ pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme
         None => a.running_model(),
     };
     lines.push(Line::styled(ui::fit(&model, w), style(4)));
+    let mut effort = vec![
+        Span::styled("effort ", style(4)),
+        Span::styled(
+            a.effort.clone().unwrap_or_else(|| "default".into()),
+            if a.effort.is_some() {
+                style(theme::SECONDARY).bold()
+            } else {
+                style(5)
+            },
+        ),
+    ];
+    if w >= 26 {
+        effort.push(Span::raw("  "));
+        effort.extend(ui::hint("ctrl+t cycle", p, None).spans);
+    }
+    lines.push(Line::from(effort));
     if !a.agent.is_empty() {
         lines.push(Line::from(vec![
             Span::styled(format!("@{}", a.agent), style(theme::SECONDARY)),
@@ -653,7 +680,9 @@ pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme
         lines.push(ui::hint("space l focus  enter fold", p, None));
     }
     side.section = side.section.min(heads.len().saturating_sub(1));
-    let room = usize::from(area.height);
+    // The last row is koyori's own: name and version.
+    let room = usize::from(area.height.saturating_sub(1));
+    let used = lines.len().min(room);
     for (n, line) in lines.into_iter().take(room).enumerate() {
         let r = Rect::new(area.x, area.y + n as u16, area.width, 1);
         if focused && heads.get(side.section).is_some_and(|h| h.0 == n) {
@@ -662,6 +691,28 @@ pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme
         f.render_widget(line, r);
     }
     side.targets_right = heads.iter().map(|h| h.1).collect();
+    let bottom = area.y + area.height.saturating_sub(1);
+    // Koyori herself sits above the name when the pane has the room, unless
+    // the empty thread's home screen already shows her.
+    let home = i.history.is_empty() && a.lane != Lane::Docs && a.mode != Mode::Help;
+    if !home && let Some(rows) = art::fit(area.width, ((room - used) as u16).saturating_sub(2)) {
+        let top = bottom - rows.len() as u16;
+        let left = area.x + area.width.saturating_sub(art::width(&rows)) / 2;
+        for (i, row) in rows.iter().enumerate() {
+            f.render_widget(
+                Span::styled(*row, style(theme::PRIMARY)),
+                Rect::new(left, top + i as u16, area.width, 1),
+            );
+        }
+    }
+    f.render_widget(
+        Line::from(vec![
+            Span::styled("koyori", style(theme::PRIMARY).bold()),
+            Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), style(4)),
+        ])
+        .right_aligned(),
+        Rect::new(area.x, bottom, area.width, 1),
+    );
 }
 fn agent_line(t: &ThreadRow, branch: &str, w: usize, p: &theme::Palette) -> Line<'static> {
     let style = |c: usize| Style::default().fg(p[c]);

@@ -11,7 +11,8 @@ pub struct Config {
     pub mono: bool,
     pub remote_interrupt: bool,
     pub remote_todo: bool,
-    /// Full Vim editing in the prompt (operators, registers, Visual). Off by default.
+    /// Full Vim editing in the prompt (operators, registers, Visual). Off by
+    /// default, on by default inside Vim or Neovim.
     pub vim: bool,
     /// Harness for new sessions; None takes the roster's first ready agent.
     pub harness: Option<Provider>,
@@ -49,14 +50,19 @@ struct Layer {
 }
 #[cfg(test)]
 pub fn parse(text: &str) -> Result<Config> {
-    build(vec![toml::from_str(text)?])
+    build(vec![toml::from_str(text)?], false)
 }
+#[cfg(test)]
 pub fn defaults() -> Result<Config> {
-    build(vec![])
+    build(vec![], false)
+}
+/// The defaults for this terminal, when the config files are unusable.
+pub fn fallback() -> Result<Config> {
+    build(vec![], inside_vim())
 }
 /// Validate one extra layer on top of defaults, e.g. before writing it.
 pub fn check(text: &str) -> Result<()> {
-    build(vec![toml::from_str(text)?]).map(drop)
+    build(vec![toml::from_str(text)?], false).map(drop)
 }
 pub fn dir() -> Result<PathBuf> {
     Ok(home("XDG_CONFIG_HOME", ".config")?.join("koyori"))
@@ -107,11 +113,17 @@ pub fn load() -> Result<Config> {
                 .map_err(|_| anyhow::anyhow!("invalid TOML in {}", path.display()))?,
         )
     }
-    build(layers)
+    build(layers, inside_vim())
 }
-fn build(layers: Vec<Layer>) -> Result<Config> {
+/// Running in a Neovim terminal or Vim's `:terminal`: Vim editing is the
+/// default and the prompt keeps to Vim's keys (see App::vim_profile).
+pub fn inside_vim() -> bool {
+    std::env::var_os("NVIM").is_some() || std::env::var_os("VIM_TERMINAL").is_some()
+}
+fn build(layers: Vec<Layer>, vim: bool) -> Result<Config> {
     use Action::*;
     let mut c = Config {
+        vim,
         mono: std::env::var_os("NO_COLOR").is_some(),
         max_subagents: 3,
         delegate: true,
@@ -152,6 +164,7 @@ fn build(layers: Vec<Layer>) -> Result<Config> {
         (" A", Agents),
         (" @", Dispatch),
         (" P", Project),
+        (" X", Nuke),
         (" ?", Help),
         (" q", Quit),
         (" wn", NewTab),
@@ -200,7 +213,8 @@ fn build(layers: Vec<Layer>) -> Result<Config> {
                 "claude" => Some(Provider::Claude),
                 "agy" => Some(Provider::Agy),
                 "codex" => Some(Provider::Codex),
-                _ => anyhow::bail!("harness must be auto, claude, agy, codex or fake"),
+                "dsh" => Some(Provider::Dsh),
+                _ => anyhow::bail!("harness must be auto, claude, agy, codex, dsh or fake"),
             }
         }
         if let Some(map) = layer.base16 {

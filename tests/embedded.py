@@ -55,6 +55,8 @@ def run(home,width,phase=None):
         import re
         trace=re.sub(rb'\x1b\[[?0-9; ]*[a-zA-Z]|\x1b\(B',b'',out).replace(b'\r\n',b' ')
         raise AssertionError((keys,want,parent,report,{k:status.get(k) for k in want},trace[-1300:]))
+    # Inside Neovim koyori edits the prompt with Vim keys: Esc goes to Normal on
+    # the prompt (Edit), Esc again to reading mode, and Ctrl-X is Vim's in Insert.
     try:
         wait(parent={'name':'sample.txt'})
         t={'mode':'t','toggle':'TOGGLE' in env,'space':''}
@@ -70,7 +72,7 @@ def run(home,width,phase=None):
                 out.clear();wait(command,color=b'rust once')
                 s=wait(b't',parent=t,session='daily',route='claude',mode='Insert',theme='editor',width=width,turns=0,draft_bytes=0)
                 if not fresh:assert s['thread']==phase['thread'] and s['instance']!=phase['instance']
-                wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+                wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
                 os.write(master,b':qa!\r');assert p.wait(timeout=4)==0
                 assert not (home/'started').exists()
                 return s
@@ -79,12 +81,12 @@ def run(home,width,phase=None):
             if fresh:
                 wait(b'first\r',turns=1,running=False,last='completed')
                 if durable: wait(b'later',draft_bytes=5)
-                wait(b'\x1b',mode='Normal')
+                wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal')
             else:
                 assert s['thread']==phase['thread'] and s['instance']!=phase['instance']
-                wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+                wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
                 wait(b' oa',parent=t,turns=1,draft_bytes=12 if durable else 7)
-                wait(b'\x1b',mode='Normal')
+                wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal')
             wait(b' slop',parent=n)
             os.write(master,b':qa!\r');assert p.wait(timeout=4)==0
             end=time.monotonic()+4
@@ -99,7 +101,7 @@ def run(home,width,phase=None):
             assert not list((home/'koyori').glob('*.sock'))
             out.clear();wait(command,color=b'rust once')
             wait(b't',parent=t,route='claude',mode='Insert',theme='editor',draft_bytes=0)
-            wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+            wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
             wait(b':silent cd ..\r',parent={'cwd':str(home.parent),'mode':'n'})
             wait(b' oa',color=b'project changed')
             wait(parent=n,draft_bytes=0)
@@ -110,30 +112,30 @@ def run(home,width,phase=None):
         wait(b'slop',draft_bytes=12)
         wait(b'\x0c',parent=dict(t,parent=True),draft_bytes=12)
         wait(b'\x1b[15~',draft_bytes=12,color=b'38;2;101;67;33')
-        wait(b'\x1b',mode='Normal')
+        wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal')
         wait(b' slop',parent=n)
         wait(b' slop',parent=t,mode='Normal',draft_bytes=12)
         wait(b'\x1c\x0e',parent={'mode':'nt'})
         wait(b'i',parent=t)
         wait(b' e',parent={'prompt':True,'mode':'n'})
         wait(b'gg0dGiupdated\x1b:w\r',parent=t,draft_bytes=7)
-        wait(b'\x18e',parent={'prompt':True,'mode':'n'})
+        wait(b'\x1b',mode='Edit');wait(b' e',parent={'prompt':True,'mode':'n'})
         wait(b':q!\r',parent=t,draft_bytes=7)
         wait(b'\x1b',mode='Normal')
         wait(b' slop',parent=n)
         wait(b'viw oa',parent=t,draft_bytes=14)
-        wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+        wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
         wait(b'goo',parent=t,draft_bytes=25)
-        wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+        wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
         wait(b'0goiw',parent=t,draft_bytes=31)
-        wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+        wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
         wait(b'0viwgo',parent=t,draft_bytes=37)
-        wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+        wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
         wait(b' oe',color=b'Insert context')
         wait(b'1\r',parent=t,draft_bytes=44)
-        wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
+        wait(b'\x1b',mode='Edit');wait(b'\x1b',mode='Normal');wait(b' slop',parent=n)
         wait(b'\x1b[17~',parent=t,mode='Insert')
-        wait(b'\x18e',parent={'prompt':True,'mode':'n'})
+        wait(b'\x1b',mode='Edit');wait(b' e',parent={'prompt':True,'mode':'n'})
         wait(b':call writefile(getline(1,"$"),"context")\r:q!\r',parent=t)
         ctx=(home/'context').read_text()
         for text in ('alpha beta','fixture diagnosis','fixture item','sample.txt','second'): assert text in ctx,ctx

@@ -37,13 +37,14 @@ pub struct Deck<'a> {
     inbox: Vec<side::InboxRow>,
 }
 
-/// A new thread like `source`: same project, trust, agent, model and lane.
+/// A new thread like `source`: same project, trust, agent, model, effort and lane.
 fn fresh(source: &App) -> App {
     let mut app = App {
         route: source.route,
         gateway: source.gateway.clone(),
         model: source.model.clone(),
         agent: source.agent.clone(),
+        effort: source.effort.clone(),
         lane: if source.lane == Lane::Docs {
             Lane::Build
         } else {
@@ -52,6 +53,7 @@ fn fresh(source: &App) -> App {
         options: source.options.clone(),
         rules: source.rules.clone(),
         embedded: source.embedded,
+        in_vim: source.in_vim,
         state: source.state.clone(),
         vim: source.vim,
         project: source.project.clone(),
@@ -108,9 +110,15 @@ fn answer(t: &engine::Turn) -> String {
     let mut out = String::new();
     for (i, line) in t.answer.lines().enumerate() {
         let marker = (i == 0 && line.contains(" · "))
-            || ["Tool ", "Approval ", "Allowed once ", "Declined "]
-                .iter()
-                .any(|p| line.starts_with(p))
+            || [
+                "Tool ",
+                "Approval ",
+                "Allowed once ",
+                "Declined ",
+                wire::THOUGHT,
+            ]
+            .iter()
+            .any(|p| line.starts_with(p))
             || line.ends_with(" out") && line.contains(" in / ");
         if !marker {
             out.push_str(line);
@@ -560,6 +568,9 @@ impl<'a> Deck<'a> {
         if std::mem::take(&mut app.cascade) {
             self.stop_family(self.active, app, db, 0);
         }
+        if std::mem::take(&mut app.nuke) {
+            self.nuke(app, db)?;
+        }
         let Some(action) = app.window.take() else {
             return Ok(());
         };
@@ -590,6 +601,16 @@ impl<'a> Deck<'a> {
                 let path = app.open.take().context("No project")?;
                 return self.open_project(app, db, cfg, &path);
             }
+            Nuke => {
+                let (threads, kept) = self.nuke_plan(app, db);
+                let inbox = self.notices(app);
+                if threads.is_empty() && inbox == 0 {
+                    app.notice = "Nothing to clear · running and waiting threads stay".into();
+                } else {
+                    app.ask_nuke(threads.len(), inbox, kept);
+                }
+                return Ok(());
+            }
             _ => (),
         }
         let count = self.parked.len() + 1;
@@ -605,6 +626,7 @@ impl<'a> Deck<'a> {
                 }
                 if let Some(a) = app.carry_agent.take() {
                     target.agent = a.name.clone();
+                    target.effort = a.effort.clone();
                 }
                 target.refresh_skip(cfg);
                 if action == Handoff {
@@ -682,6 +704,109 @@ impl<'a> Deck<'a> {
         }
         // A handoff is a draft to edit, so it always opens in the prompt.
         self.focus(n, app, db, action != Handoff);
+        Ok(())
+    }
+    /// Threads clearing the left pane would archive, and how many others stay
+    /// besides the open one: anything running, queued, waiting on an approval
+    /// or gate, or holding a draft, and the parents of those.
+    fn nuke_plan(&self, app: &App, db: &Store) -> (Vec<usize>, usize) {
+        let all: Vec<(usize, &App, &Store)> = self
+            .parked
+            .iter()
+            .map(|p| (p.number, &p.app, &p.db))
+            .chain(std::iter::once((self.active, app, db)))
+            .collect();
+        let busy = |a: &App, d: &Store| {
+            d.live()
+                || a.job.waiting()
+                || a.approvals() > 0
+                || d.held().unwrap_or(true)
+                || !a.draft.text().trim().is_empty()
+        };
+        let mut keep: std::collections::BTreeSet<usize> = all
+            .iter()
+            .filter(|(n, a, d)| *n == self.active || busy(a, d))
+            .map(|x| x.0)
+            .collect();
+        let parent = |n: usize| all.iter().find(|x| x.0 == n).and_then(|x| x.1.parent);
+        for n in keep.clone() {
+            let mut at = parent(n);
+            for _ in 0..8 {
+                let Some(p) = at else { break };
+                keep.insert(p);
+                at = parent(p);
+            }
+        }
+        let gone = all
+            .iter()
+            .map(|x| x.0)
+            .filter(|n| !keep.contains(n))
+            .collect();
+        (gone, keep.len().saturating_sub(1))
+    }
+    /// Finished and failed notices in every open project's inbox.
+    fn notices(&self, app: &App) -> usize {
+        app.board
+            .data
+            .inbox
+            .iter()
+            .chain(self.elsewhere.iter().flat_map(|e| &e.1))
+            .filter(|c| matches!(c.kind.as_str(), "Review" | "Failure"))
+            .count()
+    }
+    /// Clear the left pane: the inbox's notices and every finished thread.
+    fn nuke(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
+        let (gone, _) = self.nuke_plan(app, db);
+        let mut cleared = db.clear_inbox()?;
+        let mut seen = vec![app.project.clone()];
+        for p in &mut self.parked {
+            if !seen.contains(&p.app.project) {
+                seen.push(p.app.project.clone());
+                cleared += p.db.clear_inbox()?;
+            }
+        }
+        let (mut archived, mut bound) = (0, 0);
+        for n in gone {
+            let Some(i) = self.parked.iter().position(|p| p.number == n) else {
+                continue;
+            };
+            if self.parked[i].db.archive()? {
+                self.parked.remove(i);
+                archived += 1;
+            } else {
+                bound += 1;
+            }
+        }
+        // Subagents whose parent left the list stand on their own.
+        let numbers = self.numbers();
+        for p in &mut self.parked {
+            if p.app.parent.is_some_and(|q| !numbers.contains(&q)) {
+                p.app.parent = None;
+                p.app.save_meta(&mut p.db)?;
+            }
+        }
+        if app.parent.is_some_and(|q| !numbers.contains(&q)) {
+            app.parent = None;
+            app.save_meta(db)?;
+        }
+        if self
+            .split
+            .is_some_and(|s| !numbers.contains(&s.first) || !numbers.contains(&s.second))
+        {
+            self.split = None;
+        }
+        app.board.refresh(db)?;
+        self.polled = None;
+        self.side.cursor = 0;
+        app.notice = format!(
+            "Archived {archived} thread{}, cleared {cleared} from the inbox{}",
+            if archived == 1 { "" } else { "s" },
+            if bound > 0 {
+                " · threads bound to Neovim stay"
+            } else {
+                ""
+            }
+        );
         Ok(())
     }
     fn open_project(
@@ -775,7 +900,15 @@ impl<'a> Deck<'a> {
     }
     /// Keys while a side pane has focus; false hands the key to the App.
     pub fn side_key(&mut self, k: KeyEvent, app: &mut App, db: &mut Store) -> Result<bool> {
-        if !(k.modifiers - M::SHIFT).is_empty() || !app.pending.is_empty() {
+        // Typing in the prompt means the conversation has focus.
+        if app.mode == Mode::Draft {
+            self.side.focus = Pane::Center;
+        }
+        // A dialog or menu opened from a pane gets its own keys.
+        if !(k.modifiers - M::SHIFT).is_empty()
+            || !app.pending.is_empty()
+            || app.mode != Mode::Normal
+        {
             return Ok(false);
         }
         match self.side.focus {
@@ -794,6 +927,7 @@ impl<'a> Deck<'a> {
                     Enter | Char('o') => self.activate(app, db)?,
                     Char('p') => self.paste_result(app, db)?,
                     Char('x') => self.stop_selected(app, db)?,
+                    Char('X') => app.window = Some(Action::Nuke),
                     Char('d') => self.dismiss(app, db)?,
                     _ => return Ok(false),
                 }
@@ -874,6 +1008,10 @@ impl<'a> Deck<'a> {
         );
         pa.paste(text);
         pa.volatile = true;
+        if parent == self.active {
+            // Straight to the prompt it went into, to read it over and send.
+            self.side.focus = Pane::Center;
+        }
         app.notice = format!("Pasted #{n}'s result into #{parent}'s prompt");
         Ok(())
     }
@@ -974,7 +1112,7 @@ impl<'a> Deck<'a> {
         rows
     }
     pub fn status(&self) -> serde_json::Value {
-        json!(self.parked.iter().map(|p|json!({"tab":p.number,"thread":p.db.thread,"running":p.db.live(),"approvals":p.app.approvals(),"last":p.db.history().last().map(|t|&t.state),"parent":p.app.parent,"agent":p.app.agent,"job":p.app.job,"project":p.app.project})).collect::<Vec<_>>())
+        json!(self.parked.iter().map(|p|json!({"tab":p.number,"thread":p.db.thread,"running":p.db.live(),"approvals":p.app.approvals(),"last":p.db.history().last().map(|t|&t.state),"parent":p.app.parent,"agent":p.app.agent,"job":p.app.job,"project":p.app.project,"effort":p.app.effort})).collect::<Vec<_>>())
     }
     fn rows(&self, app: &App, db: &Store) -> Vec<side::ThreadRow> {
         let mut out: Vec<side::ThreadRow> = self
@@ -1126,6 +1264,10 @@ impl<'a> Deck<'a> {
     pub fn draw(&mut self, f: &mut Frame, app: &mut App, db: &Store, c: &config::Config) {
         let full = f.area();
         let (_, colors) = theme::resolve(c, &app.editor);
+        // A paste or command can put the caret in the prompt from a pane.
+        if app.mode == Mode::Draft {
+            self.side.focus = Pane::Center;
+        }
         let beside = matches!(
             app.mode,
             Mode::Normal

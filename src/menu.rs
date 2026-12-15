@@ -9,6 +9,11 @@ use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
 pub const COMMANDS: &[(Action, &str, &str)] = &[
     (NewTab, "new", "New thread"),
     (PickHarness, "model", "Switch harness or model"),
+    (
+        Effort,
+        "effort",
+        "Reasoning effort, low to max (ctrl+t cycles)",
+    ),
     (Agents, "agents", "Agents: boot order, models, subagents"),
     (
         Dispatch,
@@ -24,6 +29,11 @@ pub const COMMANDS: &[(Action, &str, &str)] = &[
         "Ask before acting, or skip prompts",
     ),
     (ClearInbox, "clear", "Clear finished items from the inbox"),
+    (
+        Nuke,
+        "nuke",
+        "Clear the left pane: inbox and finished threads",
+    ),
     (Project, "project", "Open another project (repo)"),
     (Sidebar, "sidebar", "Show or hide the side panes"),
     (PaneLeft, "", "Inbox and threads pane"),
@@ -115,6 +125,8 @@ pub enum Pick {
     Project(PathBuf),
     /// A new roster agent of this harness.
     NewAgent(&'static str),
+    /// A reasoning effort; None leaves it to the CLI.
+    Effort(Option<String>),
     Nothing,
 }
 #[derive(Clone)]
@@ -160,6 +172,7 @@ pub enum Kind {
     Dispatch,
     Projects,
     NewAgent,
+    Effort,
 }
 #[derive(Default)]
 pub struct Menu {
@@ -197,6 +210,7 @@ impl Menu {
             Kind::Dispatch => "Dispatch a subagent",
             Kind::Projects => "Projects",
             Kind::NewAgent => "Add an agent",
+            Kind::Effort => "Effort",
         }
     }
     /// Keep the "use what I typed" row in step with the filter.
@@ -464,6 +478,7 @@ impl Menu {
         for (p, login) in [
             (Provider::Codex, "ChatGPT login"),
             (Provider::Agy, "Google login"),
+            (Provider::Dsh, "DeepSeek key"),
         ] {
             let Some(path) = harness::find(p.name(), None) else {
                 continue;
@@ -716,6 +731,44 @@ impl Menu {
             ..Default::default()
         }
     }
+    /// Effort levels for this thread, the current one marked.
+    pub fn effort(current: Option<&str>, harness: Provider) -> Self {
+        let mut items = vec![Item::section("How hard the agent thinks · ctrl+t cycles")];
+        let about = |e: &str| match e {
+            "low" => "quick answers, light reasoning",
+            "medium" => "balanced",
+            "high" => "deeper reasoning",
+            "xhigh" => "extra high",
+            _ => "the most the model offers",
+        };
+        let mark = |on: bool| if on { "current" } else { "" };
+        items.push(
+            Item::new("default", "the CLI's own setting", Pick::Effort(None))
+                .hint(mark(current.is_none())),
+        );
+        for e in wire::EFFORTS {
+            items.push(
+                Item::new(e, about(e), Pick::Effort(Some(e.into()))).hint(mark(current == Some(e))),
+            );
+        }
+        let note = match harness {
+            Provider::Claude => "Claude Code takes it as --effort",
+            Provider::Codex => "Codex gets the nearest level the model offers",
+            Provider::Agy => "Antigravity gets the nearest thinking level it offers",
+            Provider::Dsh => "DeepSeek Harness gets the nearest reasoning level it offers",
+            Provider::Fake => "the Fake harness ignores it",
+        };
+        let selected = current
+            .and_then(|c| wire::EFFORTS.iter().position(|e| *e == c))
+            .map_or(0, |i| i + 1);
+        Self {
+            kind: Kind::Effort,
+            items,
+            selected,
+            note: note.into(),
+            ..Default::default()
+        }
+    }
     /// Harnesses for a new roster agent.
     pub fn new_agent(cfg: &config::Config) -> Self {
         let mut items = vec![Item::section("Harness")];
@@ -723,6 +776,7 @@ impl Menu {
             ("claude", "Claude Code"),
             ("codex", "Codex"),
             ("agy", "Antigravity"),
+            ("dsh", "DeepSeek Harness"),
             ("fake", "Fake (offline)"),
         ] {
             let found = name == "fake"
