@@ -334,25 +334,30 @@ pub fn draw_left(
         }
         seen
     };
+    // Project headers only when Recents spans several projects; the right
+    // pane names the open thread's project anyway.
+    let grouped = projects.len() > 1;
     for project in &projects {
         let running = threads
             .iter()
             .filter(|t| &t.project == project && t.glyph == Glyph::Running)
             .count();
-        lines.push((
-            Line::from(vec![
-                Span::styled(short(project), style(theme::SECONDARY).bold()),
-                Span::styled(
-                    if running > 0 {
-                        format!(" · {running} working")
-                    } else {
-                        String::new()
-                    },
-                    style(4),
-                ),
-            ]),
-            None,
-        ));
+        if grouped {
+            lines.push((
+                Line::from(vec![
+                    Span::styled(short(project), style(theme::SECONDARY).bold()),
+                    Span::styled(
+                        if running > 0 {
+                            format!(" · {running} working")
+                        } else {
+                            String::new()
+                        },
+                        style(4),
+                    ),
+                ]),
+                None,
+            ));
+        }
         for (t, branch) in order.iter().filter(|(t, _)| &t.project == project) {
             let (mark, color) = glyph(t.glyph, t.active);
             let right = match (t.glyph, t.elapsed) {

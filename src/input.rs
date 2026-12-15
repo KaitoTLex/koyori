@@ -117,11 +117,13 @@ pub enum Ask {
     Trust,
     Install(usize),
     Skip,
-    /// Clear the left pane: archive this many threads and inbox notices, keeping some.
+    /// Clear the left pane: archive this many threads (the open one too when
+    /// `open`) and inbox notices, keeping `kept` others.
     Nuke {
         threads: usize,
         inbox: usize,
         kept: usize,
+        open: bool,
     },
 }
 /// Work that needs the real terminal; the main loop leaves the TUI for it.
@@ -714,11 +716,12 @@ impl App {
         }
     }
     /// Ask before clearing the left pane (the deck counts what goes).
-    pub fn ask_nuke(&mut self, threads: usize, inbox: usize, kept: usize) {
+    pub fn ask_nuke(&mut self, threads: usize, inbox: usize, kept: usize, open: bool) {
         self.ask(Ask::Nuke {
             threads,
             inbox,
             kept,
+            open,
         });
     }
     pub fn ask_trust(&mut self, after: Option<Action>) {

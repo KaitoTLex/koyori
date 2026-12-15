@@ -393,11 +393,16 @@ impl Store {
     }
     // '#' is outside the public session grammar. Reuse only this checkout's
     // lease, never the thread lock, epoch, history or checkpoint state.
+    // Thread 1 is the session itself, the others `{session}#{n}`.
     pub fn sibling(&self, session: &str, n: usize, create: bool) -> Result<Option<Self>> {
         let repo = self.workspace.as_ref().context("no checkout")?;
         ensure!(identity(&repo.root)? == repo.identity, "checkout replaced");
         let project = repo.root.to_str().context("invalid project")?;
-        let name = format!("{session}#{n}");
+        let name = if n == 1 {
+            session.to_owned()
+        } else {
+            format!("{session}#{n}")
+        };
         if !create
             && !self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM threads WHERE project=? AND session=?)",

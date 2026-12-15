@@ -126,7 +126,7 @@ Each thread has a reasoning effort, saved with it: the CLI's default or `low`, `
 
 ## Clearing the left pane (2026-12-14)
 
-`X` in the left pane, leader `X` or `/nuke` asks, then clears finished notices from every open project's inbox and archives every finished thread: its session name gets a suffix, so it is neither restored nor listed and its number is free, while its history stays. The open thread, anything running, queued, waiting on an approval or gate or holding a draft, and the parents of those stay; threads bound to a Neovim session are skipped.
+`X` in the left pane, leader `X` or `/nuke` asks, then clears finished notices from every open project's inbox and archives every finished thread: its session name gets a suffix, so it is neither restored nor listed and its number is free, while its history stays. The open thread goes too, as the user asked later the same day; a fresh thread opens in its place under the same number (thread 1 is the session itself). Anything running, queued, waiting on an approval or gate, holding a draft or a live local shell stays, with the parents of those, and so does an open thread with no turns yet, which is already clear; threads bound to a Neovim session are skipped. With one project in Recents the left pane leaves out the project name.
 
 ## Vim keys inside Vim and Neovim (2026-12-14)
 

@@ -41,7 +41,7 @@ in {
     settings = option (types.submodule {options = {
       mono = optional types.bool;
       vim = optional types.bool;
-      harness = optional (types.enum [ "auto" "claude" "agy" "fake" ]);
+      harness = optional (types.enum [ "auto" "claude" "agy" "codex" "dsh" "fake" ]);
       remote_interrupt = optional types.bool;
       remote_todo = optional types.bool;
       claude.model = optional types.str;

@@ -569,7 +569,7 @@ impl<'a> Deck<'a> {
             self.stop_family(self.active, app, db, 0);
         }
         if std::mem::take(&mut app.nuke) {
-            self.nuke(app, db)?;
+            self.nuke(app, db, cfg)?;
         }
         let Some(action) = app.window.take() else {
             return Ok(());
@@ -602,12 +602,12 @@ impl<'a> Deck<'a> {
                 return self.open_project(app, db, cfg, &path);
             }
             Nuke => {
-                let (threads, kept) = self.nuke_plan(app, db);
+                let (threads, kept, open) = self.nuke_plan(app, db);
                 let inbox = self.notices(app);
                 if threads.is_empty() && inbox == 0 {
                     app.notice = "Nothing to clear · running and waiting threads stay".into();
                 } else {
-                    app.ask_nuke(threads.len(), inbox, kept);
+                    app.ask_nuke(threads.len(), inbox, kept, open);
                 }
                 return Ok(());
             }
@@ -706,10 +706,11 @@ impl<'a> Deck<'a> {
         self.focus(n, app, db, action != Handoff);
         Ok(())
     }
-    /// Threads clearing the left pane would archive, and how many others stay
-    /// besides the open one: anything running, queued, waiting on an approval
-    /// or gate, or holding a draft, and the parents of those.
-    fn nuke_plan(&self, app: &App, db: &Store) -> (Vec<usize>, usize) {
+    /// Threads clearing the left pane would archive, the open one included;
+    /// how many others stay; whether the open one goes. Anything running,
+    /// queued, waiting on an approval or gate, holding a draft or a live shell
+    /// stays, with its parents, and so does an open thread with no turns yet.
+    fn nuke_plan(&self, app: &App, db: &Store) -> (Vec<usize>, usize, bool) {
         let all: Vec<(usize, &App, &Store)> = self
             .parked
             .iter()
@@ -722,10 +723,11 @@ impl<'a> Deck<'a> {
                 || a.approvals() > 0
                 || d.held().unwrap_or(true)
                 || !a.draft.text().trim().is_empty()
+                || a.term.shell()
         };
         let mut keep: std::collections::BTreeSet<usize> = all
             .iter()
-            .filter(|(n, a, d)| *n == self.active || busy(a, d))
+            .filter(|(n, a, d)| busy(a, d) || (*n == self.active && d.history().is_empty()))
             .map(|x| x.0)
             .collect();
         let parent = |n: usize| all.iter().find(|x| x.0 == n).and_then(|x| x.1.parent);
@@ -737,12 +739,36 @@ impl<'a> Deck<'a> {
                 at = parent(p);
             }
         }
-        let gone = all
+        let gone: Vec<usize> = all
             .iter()
             .map(|x| x.0)
             .filter(|n| !keep.contains(n))
             .collect();
-        (gone, keep.len().saturating_sub(1))
+        let open = gone.contains(&self.active);
+        let kept = keep.iter().filter(|n| **n != self.active).count();
+        (gone, kept, open)
+    }
+    /// A fresh thread under the archived open one's number, opened in its place.
+    fn replace_active(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        cfg: &config::Config,
+    ) -> Result<()> {
+        let number = self.active;
+        let mut next = fresh(app);
+        next.refresh_skip(cfg);
+        let mut store = self.store_in(&app.project.clone(), number, db)?;
+        next.save_meta(&mut store)?;
+        self.parked.push(Parked {
+            number,
+            app: next,
+            db: store,
+        });
+        self.focus(number, app, db, true);
+        // focus() swapped the archived thread into the new one's slot.
+        self.parked.pop();
+        Ok(())
     }
     /// Finished and failed notices in every open project's inbox.
     fn notices(&self, app: &App) -> usize {
@@ -754,9 +780,10 @@ impl<'a> Deck<'a> {
             .filter(|c| matches!(c.kind.as_str(), "Review" | "Failure"))
             .count()
     }
-    /// Clear the left pane: the inbox's notices and every finished thread.
-    fn nuke(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
-        let (gone, _) = self.nuke_plan(app, db);
+    /// Clear the left pane: the inbox's notices and every finished thread,
+    /// the open one too, which a fresh thread replaces.
+    fn nuke(&mut self, app: &mut App, db: &mut Store, cfg: &config::Config) -> Result<()> {
+        let (gone, _, open) = self.nuke_plan(app, db);
         let mut cleared = db.clear_inbox()?;
         let mut seen = vec![app.project.clone()];
         for p in &mut self.parked {
@@ -773,6 +800,14 @@ impl<'a> Deck<'a> {
             if self.parked[i].db.archive()? {
                 self.parked.remove(i);
                 archived += 1;
+            } else {
+                bound += 1;
+            }
+        }
+        if open {
+            if db.archive()? {
+                archived += 1;
+                self.replace_active(app, db, cfg)?;
             } else {
                 bound += 1;
             }

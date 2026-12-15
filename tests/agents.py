@@ -172,13 +172,19 @@ def subagents(home):
         w(b'@helper think hard\r', test=lambda s: len(s['background']) == 5 and s['background'][-1]['effort'] == 'high' and s['background'][-1]['job'] == 'done', t=12)
         w(b'\x14\x14\x14\x14', 'the CLI', effort=None)
         print('PASS effort: e in the Agents screen, the thread follows, a subagent starts with its agent\'s, ctrl+t cycles')
-        # X in the left pane clears it: finished threads are archived, this one stays.
+        # X in the left pane clears it: finished threads are archived; the open
+        # one has no turns yet, so it stays.
         w(b'\x18h', mode='Normal')
         w(b'X', 'Clear the left pane?', mode='Confirm', test=lambda s: s['ask'].startswith('Nuke { threads: 5'))
         w(b'y', 'Archived 5 threads', mode='Normal', background=[], inbox=0)
         w(b'\x1b', mode='Insert')
         w(b'\x18X', 'Nothing to clear', mode='Insert')
         print('PASS clearing the left pane archives finished threads and empties the inbox')
+        # With a turn behind it the open thread goes too; a fresh #1 opens in its place.
+        old = w(b'note this\r', last='completed', turns=1)['thread']
+        w(b'\x18X', 'This thread goes too', mode='Confirm', test=lambda s: s['ask'].endswith('open: true }'))
+        w(b'y', 'Archived 1 thread', mode='Insert', turns=0, tab=1, background=[], test=lambda s: s['thread'] != old)
+        print('PASS clearing the left pane takes the open thread too; a fresh one opens in its place')
         other = home/'other'
         other.mkdir()
         w(b'\x18P', mode='Projects')

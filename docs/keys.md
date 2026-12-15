@@ -158,7 +158,7 @@ From 118 columns the left pane (32 columns) sits beside the conversation; from 1
 
 Leader `h` focuses the left pane and leader `l` the right one; leader `l` from the left pane, or `h` from the right one, returns to the conversation. A focused pane takes plain keys; the leader, Ctrl-P and other modified keys work as usual. Focus returns to the prompt or to reading mode, whichever it came from.
 
-**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number. Then **Recents** with its count: every thread of the session, grouped by project, as a tree with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
+**Left pane.** First the inbox: approvals from every thread (⚠), gates (⚑), proposals (?), and finished (✓) or failed (✗) turns of other threads, each with its thread number. Then **Recents** with its count: every thread of the session as a tree, under purple project names when threads span several projects (with one project the names are left out; the right pane shows it) with subagents under the thread that started them, numbered after it (`#3.1`, `#3.2`, `#3.1.1`). Each row has a status mark (◐ working, ◌ queued, ⚠ needs approval, ✓ done, ✗ failed, ■ stopped, ● the open thread, ○ idle), `#N`, the title, the agent in its lane's color, and the elapsed time while it runs.
 
 | Key | Action |
 |---|---|
@@ -168,7 +168,7 @@ Leader `h` focuses the left pane and leader `l` the right one; leader `l` from t
 | `p` | paste a finished subagent's result into its parent's prompt, which must be empty |
 | `x` | stop the thread and its subagents |
 | `d` | dismiss a finished or failed notice; approvals, gates and proposals need an answer |
-| `X` | clear the whole pane, after `y`/`n`: finished and failed notices leave every open project's inbox, and every finished thread is archived (it leaves Recents and is not restored, its number is free again, its history stays in the database). The open thread stays, and so does every thread that is running, queued, waiting on an approval or gate, or holding a draft, with its parents; threads bound to a Neovim session are skipped. Leader `X` and `/nuke` do the same from anywhere |
+| `X` | clear the whole pane, after `y`/`n`: finished and failed notices leave every open project's inbox, and every finished thread is archived (it leaves Recents and is not restored, its number is free again, its history stays in the database). The open thread is archived too and a fresh thread opens in its place under the same number, unless it has no turns yet. Every thread that is running, queued, waiting on an approval or gate, holding a draft or a running local shell stays, with its parents; threads bound to a Neovim session are skipped. Leader `X` and `/nuke` do the same from anywhere |
 | Esc, `l`, →, `q` | back to the conversation |
 | leader `k` · `j` | jump to the inbox · the first thread |
 

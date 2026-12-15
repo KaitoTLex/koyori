@@ -973,6 +973,7 @@ fn confirm(f: &mut Frame, a: &App, area: Rect, live: bool, p: &theme::Palette) {
             threads,
             inbox,
             kept,
+            open,
         } => (
             "Clear the left pane?".into(),
             vec![
@@ -981,12 +982,19 @@ fn confirm(f: &mut Frame, a: &App, area: Rect, live: bool, p: &theme::Palette) {
                     if threads == 1 { "" } else { "s" },
                     if inbox == 1 { "" } else { "s" }
                 ),
-                if kept > 0 {
-                    format!(
-                        "Keeps this thread and {kept} that are running, wait for you or hold a draft."
-                    )
+                if open {
+                    "This thread goes too; a fresh one opens in its place.".into()
                 } else {
-                    "Keeps this thread.".into()
+                    "This thread stays.".into()
+                },
+                match kept {
+                    0 => "Nothing else is running or waiting for you.".into(),
+                    1 => {
+                        "1 other thread stays: running, waiting for you or holding a draft.".into()
+                    }
+                    n => format!(
+                        "{n} other threads stay: running, waiting for you or holding a draft."
+                    ),
                 },
                 "Archived threads leave the list; their history stays in the database.".into(),
             ],

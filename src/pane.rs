@@ -174,6 +174,10 @@ pub struct Terminal {
     exited: bool,
 }
 impl Terminal {
+    /// A local shell is still running here.
+    pub fn shell(&self) -> bool {
+        self.pty.is_some() && !self.exited
+    }
     pub fn label(&self) -> &'static str {
         if self.capture { "Capture" } else { "Terminal" }
     }
