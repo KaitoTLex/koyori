@@ -387,6 +387,13 @@ impl Host {
             },
         };
         let pinned = named.is_some();
+        // A harness asked for runs as the roster's agent for it, if any.
+        let first = first.filter(|a| a.provider() == provider).or_else(|| {
+            roster::ready(boot)
+                .into_iter()
+                .map(|(_, a)| a)
+                .find(|a| a.provider() == provider)
+        });
         let route = match (&named, &options) {
             (Some(_), Some(o)) => wire::identity(o, gateway.as_ref())?.1,
             _ => "fake".into(),
@@ -509,7 +516,13 @@ impl Host {
             vim: cfg.vim,
             ..Default::default()
         };
-        if let Some(a) = first.filter(|a| a.provider() == route) {
+        let first = first.filter(|a| a.provider() == route).or_else(|| {
+            roster::ready(cfg)
+                .into_iter()
+                .map(|(_, a)| a)
+                .find(|a| a.provider() == route)
+        });
+        if let Some(a) = first {
             app.assign(&a, cfg);
         }
         app.load(&store, cfg)?;
@@ -605,8 +618,11 @@ impl Host {
             }
         }
         self.windows[w].gone = true;
-        // A prompt it was editing has nobody to come back to.
-        if let Some(input::Outside::Editor(path)) = self.windows[w].outside.take() {
+        // A prompt or instructions it was editing have nobody to come back to.
+        if let Some(
+            input::Outside::Editor(path) | input::Outside::Instructions { file: path, .. },
+        ) = self.windows[w].outside.take()
+        {
             let _ = std::fs::remove_file(path);
         }
         // A Neovim window's own sessions end with it, as its child process
@@ -695,8 +711,21 @@ impl Host {
             }
         }
     }
+    /// Windows showing the overseers board see every session: they redraw
+    /// when any changes.
+    fn touch_boards(&mut self) {
+        for w in &mut self.windows {
+            if let Some(o) = self.sessions.iter().find(|o| o.name == w.session)
+                && o.resident == Some(w.id)
+                && o.app.board_shown()
+            {
+                w.dirty = true;
+            }
+        }
+    }
     fn advance(&mut self, now: Instant) -> Result<()> {
         let tick = now >= self.tick;
+        let mut boards = false;
         for s in 0..self.sessions.len() {
             let viewed = self.viewed(s);
             let key = (
@@ -722,12 +751,17 @@ impl Host {
             if !viewed {
                 // Sessions in the background keep working; only what they report redraws.
                 o.unread |= live && !o.db.live();
+                boards |= changed;
                 if before != o.deck.summary(&o.app, &o.db, o.unread) {
                     self.touch_all();
                 }
             } else if changed {
+                boards = true;
                 self.touch(s);
             }
+        }
+        if boards {
+            self.touch_boards();
         }
         if tick {
             self.tick = now + Duration::from_millis(120);
@@ -735,13 +769,54 @@ impl Host {
         Ok(())
     }
     fn animate(&mut self) {
+        // The overseers board shows every session's work.
+        let moving = self.sessions.iter().any(|o| o.deck.animating(&o.db));
         for w in &mut self.windows {
             if let Some(o) = self.sessions.iter().find(|o| o.name == w.session)
-                && o.deck.animating(&o.db)
+                && (o.deck.animating(&o.db)
+                    || (moving && o.resident == Some(w.id) && o.app.board_shown()))
             {
                 w.dirty = true;
             }
         }
+    }
+    /// Every project's orchestrator for window `w`'s overseers board: its
+    /// own session's first, then the others by name, as the left pane
+    /// leaves out a Neovim window's own sessions.
+    fn overseer_rows(&self, s: usize, id: WinId) -> Vec<overseers::Row> {
+        let mut order: Vec<usize> = (0..self.sessions.len()).filter(|i| *i != s).collect();
+        order.sort_by(|a, b| self.sessions[*a].name.cmp(&self.sessions[*b].name));
+        order.insert(0, s);
+        let mut rows = vec![];
+        for i in order {
+            let o = &self.sessions[i];
+            if i != s && (o.pinned || o.owner.is_some_and(|x| x != id)) {
+                continue;
+            }
+            rows.extend(o.deck.overseers(&o.app, &o.db, &o.name, &self.configs.base));
+        }
+        rows
+    }
+    /// Sessions in the database no window has open, latest first, for the
+    /// board's Recent section.
+    fn recent(&self, s: usize) -> Vec<overseers::Recent> {
+        let open: Vec<&str> = self.sessions.iter().map(|o| o.name.as_str()).collect();
+        let rows = self.sessions[s].db.sessions().unwrap_or_default();
+        rows.into_iter()
+            .filter(|r| !open.contains(&r.name.as_str()))
+            .filter_map(|r| {
+                let project = PathBuf::from(r.homes.first().or(r.projects.first())?);
+                project.is_dir().then(|| overseers::Recent {
+                    elsewhere: control::elsewhere(&r.name),
+                    trusted: harness::trusted(&self.state, &project),
+                    session: r.name,
+                    project,
+                    title: r.title,
+                    at: r.at,
+                })
+            })
+            .take(12)
+            .collect()
     }
     /// Make window `w` the one being served: resident in its session, its
     /// terminal's colors and config. Returns its session and config key.
@@ -789,6 +864,23 @@ impl Host {
         }
         self.sessions[s].deck.others = rows;
         self.sessions[s].deck.others_inbox = asks;
+        // The overseers board, and a menu opened over it, show every project.
+        if self.sessions[s].app.board_shown() {
+            let rows = self.overseer_rows(s, id);
+            let count = self.sessions.len();
+            let stale = {
+                let b = &self.sessions[s].app.overseers;
+                b.stale || b.seen != count
+            };
+            let recent = stale.then(|| self.recent(s));
+            let b = &mut self.sessions[s].app.overseers;
+            if let Some(r) = recent {
+                b.recent = r;
+                b.stale = false;
+                b.seen = count;
+            }
+            b.set_rows(rows);
+        }
         let others_here = self
             .windows
             .iter()
@@ -916,6 +1008,7 @@ impl Host {
             changed |= was != o.db.live() || revision != o.app.editor.revision;
             if changed {
                 self.touch(s);
+                self.touch_boards();
             }
         }
         Ok(())
@@ -959,6 +1052,7 @@ impl Host {
                 }
                 o.app.docs.confirm = false;
                 o.app.board.confirm = None;
+                o.app.overseers.blur();
                 o.app.cancel();
                 o.app.card.visible = false;
                 if o.app.mode == Mode::Confirm {
@@ -979,11 +1073,235 @@ impl Host {
             self.reload_now = true;
         }
         self.touch(s);
+        if let Some(command) = self.sessions[s].app.overseers.command.take() {
+            self.oversee(w, s, command).await;
+        }
         if let Some(name) = self.sessions[s].app.switch.take() {
             let to = self.sessions[s].app.switch_to.take();
             self.switch(w, s, name, to).await;
         }
         Ok(())
+    }
+    /// What window `w`'s overseers board asked for (overseers::Command); `s`
+    /// is the window's session.
+    async fn oversee(&mut self, w: usize, s: usize, command: overseers::Command) {
+        use overseers::Command;
+        let notice = match command {
+            Command::Prompt {
+                targets,
+                text,
+                trust,
+            } => self.prompt_all(w, targets, &text, &trust).await,
+            Command::Interrupt(t) => match self.find(&t.session) {
+                Some(i) => {
+                    let o = &mut self.sessions[i];
+                    let thread = t.thread.clone().unwrap_or_default();
+                    match o.deck.interrupt(&mut o.app, &mut o.db, &thread) {
+                        Ok(_) => format!("Stopped {} #{} and its subagents", t.session, t.tab),
+                        Err(e) => e.to_string(),
+                    }
+                }
+                None => format!("{} isn't open", t.session),
+            },
+            Command::Go { target, review } => {
+                self.go(w, s, target, review).await;
+                return;
+            }
+            Command::Open(path) => self
+                .open_folder(w, &path)
+                .await
+                .unwrap_or_else(|e| e.to_string()),
+        };
+        if let Some(i) = self.of(w) {
+            self.sessions[i].app.overseers.notice = notice;
+        }
+        self.touch_all();
+    }
+    /// Send `text` to each target's orchestrator, opening the sessions not
+    /// open yet and trusting `trust` first. Says what happened.
+    async fn prompt_all(
+        &mut self,
+        w: usize,
+        targets: Vec<overseers::Target>,
+        text: &str,
+        trust: &[PathBuf],
+    ) -> String {
+        let mut failed = vec![];
+        for p in trust {
+            match harness::trust(&self.state, p) {
+                Ok(()) => {
+                    let claude = self.configs.base.claude.clone();
+                    for o in &mut self.sessions {
+                        o.deck.each(&mut o.app, &o.db, |_, a| {
+                            if a.project == *p {
+                                a.options.get_or_insert_with(|| claude.clone());
+                            }
+                        });
+                    }
+                }
+                Err(e) => failed.push(format!("{}: {e}", harness::short(p))),
+            }
+        }
+        let (mut sent, mut queued) = (vec![], vec![]);
+        for t in targets {
+            let name = match &t.thread {
+                Some(_) => format!("{} #{}", t.session, t.tab),
+                None => t.session.clone(),
+            };
+            let i = match self.find(&t.session) {
+                Some(i) => i,
+                None => match self.open_listed(&t.session, w).await {
+                    Ok(i) => i,
+                    Err(e) => {
+                        failed.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                },
+            };
+            let key = (
+                false,
+                false,
+                self.sessions[i].skip || self.configs.skip_flag,
+            );
+            let key = if self.configs.service { key } else { BASE };
+            let cfg = self.configs.get(key);
+            let o = &mut self.sessions[i];
+            let thread = t
+                .thread
+                .clone()
+                .unwrap_or_else(|| o.deck.orchestrator(&o.app, &o.db));
+            match o
+                .deck
+                .submit(&mut o.app, &mut o.db, cfg, &thread, text, None)
+            {
+                Ok(v) if v["state"] == "queued" => queued.push(name),
+                Ok(_) => sent.push(name),
+                Err((_, m)) => failed.push(format!("{name}: {m}")),
+            }
+        }
+        let mut said = vec![];
+        if !sent.is_empty() {
+            said.push(format!("Sent to {}", sent.join(", ")));
+        }
+        if !queued.is_empty() {
+            said.push(format!("waits for the turn in {}", queued.join(", ")));
+        }
+        said.extend(failed);
+        said.join(" · ")
+    }
+    /// Take window `w` from session `s` to `target`'s thread, reviewing its
+    /// request; the board closes as it goes.
+    async fn go(&mut self, w: usize, s: usize, target: overseers::Target, review: bool) {
+        {
+            let a = &mut self.sessions[s].app;
+            a.mode = a.overseers.back;
+            if a.mode == Mode::Draft {
+                a.focus_composer();
+            }
+        }
+        if target.session == self.sessions[s].name {
+            let o = &mut self.sessions[s];
+            if o.deck.open_thread(target.tab, &mut o.app, &mut o.db)
+                && review
+                && o.app.front().is_some()
+            {
+                o.app.mode = Mode::Normal;
+                let cfg = config::Config::default();
+                if let Err(e) = o.app.dispatch(Action::ReviewRequest, &cfg, &mut o.db) {
+                    o.app.notice = e.to_string();
+                }
+            }
+        } else {
+            self.switch(w, s, target.session, Some((target.tab, review)))
+                .await;
+        }
+        self.touch_all();
+    }
+    /// Open `path` as a new session, as `koyori` launched there would, and
+    /// put the board's cursor on it.
+    async fn open_folder(&mut self, w: usize, path: &Path) -> Result<String> {
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("No folder {}", path.display()))?;
+        ensure!(root.is_dir(), "{} isn't a folder", root.display());
+        let select = |host: &mut Self, name: String| {
+            if let Some(i) = host.of(w) {
+                let b = &mut host.sessions[i].app.overseers;
+                b.select = Some(name);
+                b.stale = true;
+            }
+        };
+        if let Some(name) = self
+            .sessions
+            .iter()
+            .find(|o| o.deck.project(&o.app, &o.db).as_ref() == Some(&root))
+            .map(|o| o.name.clone())
+        {
+            select(self, name.clone());
+            return Ok(format!("{name} is open here"));
+        }
+        let name = self.fresh_name(&root)?;
+        let launch = Launch {
+            cwd: root.clone(),
+            session: Some(name.clone()),
+            checkpoints: self.windows[w].launch.checkpoints,
+            untracked: self.windows[w].launch.untracked,
+            ..Default::default()
+        };
+        let i = self.open(&launch, None).await?;
+        let trusted = self.sessions[i].app.options.is_some();
+        select(self, name.clone());
+        Ok(format!(
+            "Opened {name} · {}{}",
+            harness::short(&root),
+            if trusted || self.sessions[i].app.route == Provider::Fake {
+                ""
+            } else {
+                " · sending there asks to trust it"
+            }
+        ))
+    }
+    /// A session name for a folder: its own name, made valid, with `-2`,
+    /// `-3`… where another project's session has it.
+    fn fresh_name(&self, root: &Path) -> Result<String> {
+        let base: String = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(40)
+            .collect();
+        let base = if valid_session(&base) {
+            base
+        } else {
+            "project".into()
+        };
+        let known = match self.sessions.first() {
+            Some(o) => o.db.sessions()?,
+            None => vec![],
+        };
+        for n in 1..100 {
+            let name = if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{n}")
+            };
+            if !valid_session(&name) || self.find(&name).is_some() || control::elsewhere(&name) {
+                continue;
+            }
+            match known.iter().find(|s| s.name == name) {
+                Some(s) if !s.homes.iter().any(|p| Path::new(p) == root) => continue,
+                _ => return Ok(name),
+            }
+        }
+        anyhow::bail!("No free session name for {}", root.display())
     }
     /// Window `w` moves from session `s` to session `name`, live: to thread
     /// `to.0` there if given, reviewing its request if `to.1`.
@@ -1144,9 +1462,11 @@ impl Host {
         self.control()?;
         Ok(())
     }
-    /// The loop of a standalone koyori: its own terminal is window 0.
-    pub async fn run_local(&mut self) -> Result<()> {
+    /// The loop of a standalone koyori: its own terminal is window 0, and
+    /// `typed` what it was sent while it answered for its colors (probe.rs).
+    pub async fn run_local(&mut self, typed: Vec<Event>) -> Result<()> {
         use crossterm::event;
+        let mut typed = std::collections::VecDeque::from(typed);
         use tokio::signal::unix::{SignalKind, signal};
         let mut hup = signal(SignalKind::hangup())?;
         let mut term = signal(SignalKind::terminate())?;
@@ -1169,10 +1489,11 @@ impl Host {
                     self.exit = true;
                     break;
                 }
-                if !event::poll(Duration::ZERO)? {
-                    break;
-                }
-                let e = event::read()?;
+                let e = match typed.pop_front() {
+                    Some(e) => e,
+                    None if event::poll(Duration::ZERO)? => event::read()?,
+                    None => break,
+                };
                 self.event(0, e).await?;
                 if let Some(job) = self.after(0)? {
                     let result = {

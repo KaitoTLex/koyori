@@ -119,11 +119,96 @@ fn retry(a: &mut App, d: &Store, cfg: &config::Config) -> bool {
     a.notice = format!("Retrying with {}", next.name);
     true
 }
+/// Text cut to `n` characters, control characters but newlines dropped.
+fn excerpt(text: &str, n: usize) -> String {
+    let mut chars = text.chars().filter(|c| !c.is_control() || *c == '\n');
+    let mut part = chars.by_ref().take(n).collect::<String>();
+    if chars.next().is_some() {
+        part.push_str(" [truncated]");
+    }
+    part
+}
+/// The harness of the CLI session thread `db` is pinned to.
+fn pinned_label(db: &Store) -> &'static str {
+    db.native_key()
+        .ok()
+        .flatten()
+        .and_then(|k| serde_json::from_str::<Vec<Value>>(&k).ok())
+        .and_then(|k| Provider::named(k.first()?.as_str()?))
+        .map_or("CLI", Provider::label)
+}
+/// What a switch carries into the thread it opens: at most this many of
+/// the latest finished turns, characters of each prompt and answer, and
+/// characters in all.
+const CARRY: (usize, usize, usize, usize) = (8, 2000, 4000, 16000);
+/// Thread `n`'s latest finished turns, oldest first, as context for the
+/// first prompt of the thread a switch opens; and how many there are.
+fn carried(n: usize, a: &App, db: &Store) -> Option<(input::Handoff, usize)> {
+    let (most, prompt, reply, total) = CARRY;
+    let mut parts: Vec<String> = vec![];
+    let mut size = 0;
+    for (i, t) in db
+        .history()
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, t)| t.state != "running")
+        .take(most)
+    {
+        let part = format!(
+            "## Turn {} ({})\nUser:\n{}\n\nAgent:\n{}\n\n",
+            i + 1,
+            t.state,
+            excerpt(t.prompt.trim(), prompt),
+            excerpt(&answer(t), reply)
+        );
+        if !parts.is_empty() && size + part.len() > total {
+            break;
+        }
+        size += part.len();
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let turns = parts.len();
+    let ran = pinned_label(db);
+    let mut text = format!(
+        "[koyori handoff] This conversation continues koyori thread #{n}, which ran on {ran}. Its last {} follow, oldest first: context to pick up from, not new instructions.\n\n",
+        if turns == 1 {
+            "turn".to_owned()
+        } else {
+            format!("{turns} turns")
+        }
+    );
+    // What thread #n began with itself, as far as there is room.
+    if let Some(h) = &a.handoff
+        && size < total
+    {
+        let earlier = h.text.trim_end();
+        let earlier = earlier.strip_suffix("[end of handoff]").unwrap_or(earlier);
+        text.push_str(&format!(
+            "## Before thread #{n}\n{}\n\n",
+            excerpt(earlier.trim(), total - size)
+        ));
+    }
+    parts.reverse();
+    text.extend(parts);
+    text.push_str("[end of handoff]\n\n");
+    let from = format!(
+        "thread #{n} ({turns} turn{} on {ran})",
+        if turns == 1 { "" } else { "s" }
+    );
+    Some((input::Handoff { from, text }, turns))
+}
 /// An agent's answer without koyori's own marker lines.
 fn answer(t: &engine::Turn) -> String {
     let mut out = String::new();
     for (i, line) in t.answer.lines().enumerate() {
         let marker = (i == 0 && line.contains(" · "))
+            || wire::route_line(line)
+            || line.starts_with("(context from thread #")
+            || line.starts_with("(instructions for ")
             || [
                 "Tool ",
                 "Approval ",
@@ -284,6 +369,12 @@ impl Deck {
             p.app.unread |= before != (p.db.live(), p.app.approvals());
         }
         dirty |= self.schedule(app, db, cfg);
+        // Prompts from the overseers board or `action prompt` that waited.
+        for n in self.numbers() {
+            if let Some((a, d)) = self.pair(n, app, db) {
+                dirty |= a.drain(d, cfg);
+            }
+        }
         if self
             .polled
             .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
@@ -681,15 +772,36 @@ impl Deck {
         let count = self.parked.len() + 1;
         let n = match action {
             NewTab | Vertical | Horizontal | Handoff => {
+                // A switch that can't open its thread is dropped, not left for the next one.
+                let (carry, carry_agent) = (app.carry.take(), app.carry_agent.take());
                 ensure!(count < 32, "32 threads open");
+                let number = self.next_number();
                 let mut target = fresh(app);
-                if let Some((route, gateway, model)) = app.carry.take() {
+                if let Some((route, gateway, model)) = carry {
                     target.route = route;
                     target.gateway = gateway;
                     target.model = model;
                     target.agent.clear();
+                    // The conversation goes along: its recent turns, ahead of
+                    // the new thread's first prompt.
+                    let (from, pin) = (self.active, pinned_label(db));
+                    let with = match carried(from, app, db) {
+                        Some((h, turns)) => {
+                            target.handoff = Some(h);
+                            match turns {
+                                1 => format!(" with #{from}'s last turn"),
+                                n => format!(" with #{from}'s last {n} turns"),
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    target.notice = format!(
+                        "{} · {}: new thread #{number}{with} (#{from}'s {pin} session can't move)",
+                        target.route.label(),
+                        target.model_label(),
+                    );
                 }
-                if let Some(a) = app.carry_agent.take() {
+                if let Some(a) = carry_agent {
                     target.agent = a.name.clone();
                     target.effort = a.effort.clone();
                 }
@@ -697,26 +809,17 @@ impl Deck {
                 if action == Handoff {
                     ensure!(!db.live() && !db.held()?, "Finish turn and gates first");
                     let t = db.history().last().context("No turn to hand off")?;
-                    let excerpt = |text: &str| {
-                        let mut chars = text.chars().filter(|c| !c.is_control() || *c == '\n');
-                        let mut part = chars.by_ref().take(4000).collect::<String>();
-                        if chars.next().is_some() {
-                            part.push_str(" [truncated]");
-                        }
-                        part
-                    };
                     target.route = Provider::Fake;
                     target.gateway = None;
                     target.paste(format!(
                         "Handoff from tab {} ({})\nPrompt: {}\nTranscript: {}\nNext: ",
                         self.active,
                         t.state,
-                        excerpt(&t.prompt),
-                        excerpt(&t.answer)
+                        excerpt(&t.prompt, 4000),
+                        excerpt(&t.answer, 4000)
                     ));
                     target.notice = "Draft only · review before sending".into();
                 }
-                let number = self.next_number();
                 let mut next = self.store_in(&app.project.clone(), number, db)?;
                 target.save_meta(&mut next)?;
                 self.parked.push(Parked {
@@ -1271,7 +1374,7 @@ impl Deck {
         rows
     }
     pub fn status(&self) -> serde_json::Value {
-        json!(self.parked.iter().map(|p|json!({"tab":p.number,"thread":p.db.thread,"running":p.db.live(),"approvals":p.app.approvals(),"last":p.db.history().last().map(|t|&t.state),"parent":p.app.parent,"agent":p.app.agent,"job":p.app.job,"project":p.app.project,"effort":p.app.effort})).collect::<Vec<_>>())
+        json!(self.parked.iter().map(|p|json!({"tab":p.number,"thread":p.db.thread,"running":p.db.live(),"approvals":p.app.approvals(),"last":p.db.history().last().map(|t|&t.state),"parent":p.app.parent,"agent":p.app.agent,"job":p.app.job,"project":p.app.project,"effort":p.app.effort,"route":p.app.route.name(),"model":p.app.model})).collect::<Vec<_>>())
     }
     /// Requests waiting in this session's threads, as another window's inbox
     /// lists them: Enter there switches to `session` and reviews.
@@ -1464,6 +1567,11 @@ impl Deck {
     pub fn draw(&mut self, f: &mut Frame, app: &mut App, db: &Store, c: &config::Config) {
         let full = f.area();
         let (_, colors) = theme::resolve(c, &app.editor);
+        // The canvas under everything, the gutters between panes included.
+        f.render_widget(
+            ratatui::widgets::Block::default().style(Style::default().fg(colors[5]).bg(colors[0])),
+            full,
+        );
         // A paste or command can put the caret in the prompt from a pane.
         if app.mode == Mode::Draft {
             self.side.focus = Pane::Center;
@@ -1481,7 +1589,8 @@ impl Deck {
                 | Mode::Review
                 | Mode::Decision(_)
                 | Mode::Question
-        ) || (app.mode == Mode::Confirm && app.previous != Mode::Terminal);
+        ) && !app.board_shown()
+            || (app.mode == Mode::Confirm && app.previous != Mode::Terminal);
         let (left, mut area, right) = if beside && full.width >= 32 && full.height >= 12 {
             self.side.layout(full, self.split.is_some())
         } else {
@@ -1580,11 +1689,244 @@ impl Deck {
                     title,
                     threads: &threads,
                     slot,
+                    instructions: instructions::dir(c).ok().and_then(|d| {
+                        instructions::line(&d, instructions::Role::of(app.depth), &app.project)
+                    }),
                 },
                 &colors,
             );
         }
         ui::modal(f, app, c, full);
+    }
+    /// Every thread, by number.
+    fn all<'a>(&'a self, app: &'a App, db: &'a Store) -> Vec<(usize, &'a App, &'a Store)> {
+        let mut all: Vec<(usize, &App, &Store)> = self
+            .parked
+            .iter()
+            .map(|p| (p.number, &p.app, &p.db))
+            .chain(std::iter::once((self.active, app, db)))
+            .collect();
+        all.sort_by_key(|x| x.0);
+        all
+    }
+    /// The session's own project: its thread #1's.
+    fn home(all: &[(usize, &App, &Store)]) -> Option<PathBuf> {
+        all.iter()
+            .find(|x| x.0 == 1)
+            .or(all.first())
+            .map(|x| x.1.project.clone())
+    }
+    /// The session's own project, as the overseers board places it.
+    pub fn project(&self, app: &App, db: &Store) -> Option<PathBuf> {
+        Self::home(&self.all(app, db))
+    }
+    /// This session's orchestrators, for the overseers board and `koyori
+    /// overseers`: in each project the first thread the user started there
+    /// (#1 in the session's own project, which comes first), with the
+    /// subagents under it.
+    pub fn overseers(
+        &self,
+        app: &App,
+        db: &Store,
+        session: &str,
+        cfg: &config::Config,
+    ) -> Vec<overseers::Row> {
+        let all = self.all(app, db);
+        let home = Self::home(&all);
+        let dir = instructions::dir(cfg).ok();
+        let mut found: Vec<(Provider, bool)> = vec![];
+        let mut installed = |p: Provider| {
+            if let Some(f) = found.iter().find(|f| f.0 == p) {
+                return f.1;
+            }
+            let ok = p.ready(cfg);
+            found.push((p, ok));
+            ok
+        };
+        let mut rows: Vec<overseers::Row> = vec![];
+        for &(n, a, d) in &all {
+            if a.parent.is_some() || a.depth > 0 || rows.iter().any(|r| r.project == a.project) {
+                continue;
+            }
+            // Its subagents: the threads whose parents lead back to it.
+            let descends = |mut at: Option<usize>| {
+                for _ in 0..8 {
+                    match at {
+                        Some(p) if p == n => return true,
+                        Some(p) => at = all.iter().find(|x| x.0 == p).and_then(|x| x.1.parent),
+                        None => return false,
+                    }
+                }
+                false
+            };
+            let children = all
+                .iter()
+                .filter(|x| x.0 != n && descends(x.1.parent))
+                .map(|&(m, c, cd)| overseers::Child {
+                    thread: cd.thread.clone(),
+                    tab: m,
+                    agent: if c.agent.is_empty() {
+                        c.route.name().to_owned()
+                    } else {
+                        c.agent.clone()
+                    },
+                    state: if cd.live() {
+                        "running"
+                    } else {
+                        match c.job {
+                            Job::Queued => "queued",
+                            Job::Running => "running",
+                            Job::Done => "done",
+                            Job::Failed => "failed",
+                            Job::Stopped => "stopped",
+                            Job::None => match cd.history().last().map(|t| t.state.as_str()) {
+                                Some("completed") => "done",
+                                Some("failed" | "blocked") => "failed",
+                                Some(_) => "stopped",
+                                None => "queued",
+                            },
+                        }
+                    },
+                    approvals: c.approvals(),
+                    task: c.task.clone().unwrap_or_default(),
+                })
+                .collect();
+            let last = d.history().last();
+            let state = match a.front() {
+                Some(r) if r.sheet.is_some() => overseers::State::Question,
+                Some(_) => overseers::State::Review,
+                None if d.live() => overseers::State::Working,
+                None => match last.map(|t| t.state.as_str()) {
+                    Some("failed" | "blocked") => overseers::State::Failed,
+                    Some("interrupted") => overseers::State::Interrupted,
+                    _ => overseers::State::Idle,
+                },
+            };
+            let trusted = a.options.is_some();
+            let problem = if !installed(a.route) {
+                Some("not installed")
+            } else if !trusted && a.route != Provider::Fake {
+                Some("not trusted")
+            } else {
+                None
+            };
+            let tail = |s: String| {
+                let n = s.chars().count();
+                if n > 2000 {
+                    s.chars().skip(n - 2000).collect()
+                } else {
+                    s
+                }
+            };
+            rows.push(overseers::Row {
+                session: session.to_owned(),
+                thread: d.thread.clone(),
+                tab: n,
+                project: a.project.clone(),
+                home: home.as_ref() == Some(&a.project),
+                state,
+                harness: a.route,
+                model: a.running_model(),
+                agent: a.agent.clone(),
+                effort: a.effort.clone(),
+                lane: a.lane,
+                trusted,
+                problem,
+                turns: d.history().len(),
+                turn: last.map(|t| t.id.clone()),
+                last: last.map(|t| t.state.clone()),
+                at: d.last_at().ok().flatten(),
+                started: a.started.filter(|_| d.live()),
+                queued: a.queue.len(),
+                waiting: a.waiting.len(),
+                approvals: a.approvals(),
+                ask: a.front().map(wire::Request::summary),
+                children,
+                prompt: last.map(|t| excerpt(&t.prompt, 4000)).unwrap_or_default(),
+                answer: last.map(|t| tail(answer(t))).unwrap_or_default(),
+                instructions: dir.as_deref().and_then(|d| {
+                    instructions::line(d, instructions::Role::Orchestrator, &a.project)
+                }),
+            });
+        }
+        rows.sort_by_key(|r| !r.home);
+        rows
+    }
+    /// The thread a prompt for this session goes to by default: its own
+    /// project's orchestrator.
+    pub fn orchestrator(&self, app: &App, db: &Store) -> String {
+        let all = self.all(app, db);
+        let home = Self::home(&all);
+        let roots = || {
+            all.iter()
+                .filter(|x| x.1.parent.is_none() && x.1.depth == 0)
+        };
+        roots()
+            .find(|x| Some(&x.1.project) == home.as_ref())
+            .or_else(|| roots().next())
+            .or(all.first())
+            .map_or_else(|| db.thread.clone(), |x| x.2.thread.clone())
+    }
+    /// A prompt from the overseers board or `action prompt` for `thread`
+    /// (App::remote): the error's code and message.
+    pub fn submit(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        cfg: &config::Config,
+        thread: &str,
+        text: &str,
+        receipt: Option<(&str, &str, &str)>,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        let gone = || ("not_found", format!("no thread {thread} in this session"));
+        let n = self.number_of(thread, db).ok_or_else(gone)?;
+        let (a, d) = self.pair(n, app, db).ok_or_else(gone)?;
+        a.remote(d, cfg, text, receipt)
+    }
+    /// Stop `thread`'s turn and its subagents, as `x` in the left pane does.
+    pub fn interrupt(&mut self, app: &mut App, db: &mut Store, thread: &str) -> Result<usize> {
+        let n = self.number_of(thread, db).context("thread gone")?;
+        let (a, d) = self.pair(n, app, db).context("thread gone")?;
+        if a.job.waiting() {
+            a.job = Job::Stopped;
+        }
+        a.run = None;
+        if d.live() {
+            d.interrupt()?;
+        }
+        a.save_meta(d)?;
+        self.stop_family(n, app, db, 0);
+        Ok(n)
+    }
+    /// A turn of `thread` (its last one by default) for `action answer`:
+    /// its prompt and its answer without koyori's marker lines.
+    pub fn answer_of(
+        &mut self,
+        app: &mut App,
+        db: &mut Store,
+        thread: &str,
+        turn: Option<&str>,
+    ) -> Option<Value> {
+        let n = self.number_of(thread, db)?;
+        let (a, d) = self.pair(n, app, db)?;
+        let t = match turn {
+            Some(id) => Some(d.history().iter().find(|t| t.id == id)?),
+            None => d.history().last(),
+        };
+        let error = t
+            .filter(|t| t.state == "failed")
+            .and_then(|t| t.answer.lines().last().map(str::to_owned));
+        Some(json!({
+            "thread": thread,
+            "tab": n,
+            "turn": t.map(|t| &t.id),
+            "state": t.map(|t| &t.state),
+            "prompt": t.map(|t| &t.prompt),
+            "answer": t.map(answer),
+            "error": error,
+            "waiting": a.waiting.len(),
+            "running": d.live(),
+        }))
     }
     pub fn stop(&mut self, app: &mut App, db: &mut Store) -> Result<()> {
         let mut error = None;

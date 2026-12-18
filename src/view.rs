@@ -55,6 +55,7 @@ pub struct View {
     panes: bool,
     docs_beside: bool,
     board: organize::Board,
+    overseers: overseers::Board,
 }
 impl View {
     /// A window's view of a thread it hasn't looked at yet: the prompt
@@ -108,6 +109,7 @@ impl View {
         swap(&mut self.panes, &mut a.panes);
         swap(&mut self.docs_beside, &mut a.docs_beside);
         swap(&mut self.board, &mut a.board);
+        swap(&mut self.overseers, &mut a.overseers);
     }
 }
 

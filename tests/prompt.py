@@ -117,7 +117,8 @@ def exercise(home,width,K):
         assert 'anthropic/claude-sonnet-4.5' in route['models'] and 'base' not in route,route
         assert key.stat().st_mode&0o777==0o600 and key.parent.stat().st_mode&0o777==0o700 and key.read_text()==SECRET
         w(K['x']+b'c','connected',mode='Connect');w(b'codex',menu=dict(filter='codex',selected='Codex',rows=['Codex']))
-        w(b'\r','Install Codex?',mode='Confirm',ask='Install(2)');w(b'n',mode='Insert',draft_bytes=0)
+        # Codex is the fourth CLI: OpenCode, DeepSeek Harness, Claude Code, Codex.
+        w(b'\r','Install Codex?',mode='Confirm',ask='Install(3)');w(b'n',mode='Insert',draft_bytes=0)
         print('PASS',width,'palette, connect form, key file, install confirm')
         big=b'scroll\n'*60+b'end'
         w(b'\x1b[200~'+big+b'\x1b[201~',draft_bytes=len(big));sent.append(big.decode())
@@ -141,7 +142,8 @@ def exercise(home,width,K):
 def trust(home,width,K):
     cli=home/'.local/bin/claude';cli.parent.mkdir(parents=True);cli.write_text(CLAUDE);cli.chmod(0o700)
     with launch(home,width,K) as (w,quit,screen,seen):
-        w(b'','Claude Code','default model',route='claude',trusted=False,mode='Insert',turns=0)
+        # Direct leads the boot order, on the installed Claude Code as its model pipe.
+        w(b'','Direct','claude/default',route='direct',trusted=False,mode='Insert',turns=0)
         w(b'hi\r','Trust this folder?',mode='Confirm',ask='Trust',turns=0)
         w(K['esc'],mode='Insert',draft_bytes=2,turns=0);w(b'\r',mode='Confirm',ask='Trust');w(b'n',mode='Insert',draft_bytes=2,turns=0)
         w(b'\r',mode='Confirm',ask='Trust');assert not (home/'project/called').exists()
@@ -151,8 +153,8 @@ def trust(home,width,K):
         assert trusted.read_text().splitlines()==[str((home/'project').resolve())]
         quit()
     with launch(home,width,K) as (w,quit,screen,seen):
-        w(route='claude',trusted=True,turns=1);quit()
-    print('PASS',width,'auto-detected Claude asks trust once per folder')
+        w(route='direct',trusted=True,turns=1);quit()
+    print('PASS',width,'Direct on an auto-detected Claude asks trust once per folder')
 
 for width in (160,45):
     for K in (LEGACY,CSIU):

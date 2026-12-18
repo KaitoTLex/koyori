@@ -119,6 +119,8 @@ pub struct Args {
     tasks: Option<Vec<Task>>,
     /// `hello` from a Neovim plugin: the window it launched.
     window: Option<String>,
+    /// `prompt`: what to send.
+    text: Option<String>,
 }
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +167,10 @@ fn access(name: &str) -> Option<(Access, &'static str)> {
         "agents" => (Agent, "token thread:id"),
         "delegate" => (Agent, "token thread:id tasks:{task,agent?}[1..6]"),
         "result" => (Agent, "token thread:id"),
+        // Locally the overseers board; remotely the session's orchestrators.
+        "overseers" => (Read, ""),
+        "prompt" => (Conditional, "text:string[1..65536] thread?:id"),
+        "answer" => (Conditional, "thread?:id turn?:id"),
         _ => match lookup(name).ok()? {
             Action::Hello => (Read, "versions:u32[] window?:id"),
             Action::Status => (Read, "thread?:id"),
@@ -195,6 +201,8 @@ fn registry() -> Value {
             "agents",
             "delegate",
             "result",
+            "prompt",
+            "answer",
         ]
         .iter(),
     ) {
@@ -255,6 +263,20 @@ pub fn route(
     }
     if args.after.is_some() && r.action != "tail" {
         return fail("invalid_args");
+    }
+    if args.text.is_some() && r.action != "prompt" {
+        return fail("invalid_args");
+    }
+    if matches!(r.action.as_str(), "overseers" | "prompt" | "answer") {
+        if args.instance.is_some()
+            || args.editor.is_some()
+            || args.bridge.is_some()
+            || args.base16.is_some()
+            || args.detach.is_some()
+        {
+            return fail("invalid_args");
+        }
+        return overseer_call(&r, a, c, db, session, instance, deck);
     }
     let args = r.args.clone();
     if r.action == "editor" {
@@ -396,7 +418,10 @@ pub fn route(
             if !args.versions.is_some_and(|x| x.contains(&1)) {
                 return fail("version_mismatch");
             }
-            let mut features = vec!["fake", "tail", "receipts", "thread-status"];
+            let mut features = vec!["fake", "tail", "receipts", "thread-status", "overseers"];
+            if c.remote_prompt && a.config_error.is_empty() {
+                features.push("prompt");
+            }
             if a.embedded {
                 if a.bridge.enabled() {
                     features.push("editor-v1")
@@ -435,6 +460,12 @@ pub fn route(
     };
     if act == Action::Status {
         result["multiplexers"] = json!(theme::wrappers());
+        // The terminal's background as it said (probe.rs), if asked.
+        result["canvas"] = json!(
+            theme::profile()
+                .canvas
+                .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+        );
         result["layout"] = json!(if a.width < 60 {
             "phone"
         } else if a.visible > 1 {
@@ -452,7 +483,25 @@ pub fn route(
                 && a.run.is_none()
         );
         result["trusted"] = json!(a.options.is_some());
+        result["remote_prompt"] = json!(c.remote_prompt && a.config_error.is_empty());
+        // Which of the user's instructions go ahead of this thread's prompts.
+        result["instructions"] = instructions::dir(c).map_or(Value::Null, |d| {
+            instructions::summary(&d, instructions::Role::of(a.depth), &a.project)
+        });
+        result["waiting"] = json!(a.waiting.len());
+        if a.board_shown() {
+            result["overseers"] = a.overseers.status();
+        }
         result["gateway"] = json!(a.gateway.as_ref().map(provider::Gateway::label));
+        // The model the prompt names, and a switch's context still to send.
+        result["running_model"] = json!(a.running_model());
+        result["handoff"] = json!(
+            a.handoff
+                .as_ref()
+                .filter(|_| matches!(db.native_key(), Ok(None)))
+                .map(|h| &h.from)
+        );
+        result["notice"] = json!(a.notice);
         result["ask"] = json!((a.mode == Mode::Confirm).then(|| format!("{:?}", a.ask)));
         if a.mode == Mode::Menu {
             let rows = a.menu.rows();
@@ -474,6 +523,99 @@ pub fn route(
         result["docs_updates"] = json!(a.docs.usage.2);
     }
     json!({"v":1,"id":r.id,"ok":true,"result":result})
+}
+/// An error with a message of its own.
+fn error_with(id: &str, code: &str, message: &str) -> Value {
+    let mut e = error(id, code);
+    e["error"]["message"] = json!(message);
+    e
+}
+/// The overseers' actions: `overseers` lists this session's orchestrators
+/// (their prompts and answers only with `remote_prompt`); with
+/// `remote_prompt`, `prompt` sends to one and `answer` reads its turns.
+fn overseer_call(
+    r: &Request,
+    a: &mut App,
+    c: &config::Config,
+    db: &mut Store,
+    session: &str,
+    instance: &str,
+    deck: &mut tabs::Deck,
+) -> Value {
+    use engine::control::Prior;
+    let fail = |code| error(&r.id, code);
+    let ok = |result: Value| json!({"v":1,"id":r.id,"ok":true,"result":result});
+    let args = &r.args;
+    if args.versions.is_some() {
+        return fail("invalid_args");
+    }
+    let allowed = c.remote_prompt && a.config_error.is_empty();
+    match r.action.as_str() {
+        "overseers" => {
+            if args.thread.is_some() || args.turn.is_some() {
+                return fail("invalid_args");
+            }
+            let rows: Vec<Value> = deck
+                .overseers(a, db, session, c)
+                .iter()
+                .map(|row| {
+                    let mut v = row.json(allowed);
+                    v["instance"] = json!(instance);
+                    v
+                })
+                .collect();
+            ok(json!({
+                "session": session,
+                "instance": instance,
+                "project": deck.project(a, db),
+                "remote_prompt": allowed,
+                "orchestrators": rows,
+            }))
+        }
+        "prompt" => {
+            if !allowed {
+                return fail("forbidden");
+            }
+            let Some(text) = args.text.as_deref() else {
+                return fail("invalid_args");
+            };
+            if args.turn.is_some()
+                || text.trim().is_empty()
+                || text.len() > 65536
+                || text.contains('\0')
+            {
+                return fail("invalid_args");
+            }
+            let thread = args
+                .thread
+                .clone()
+                .unwrap_or_else(|| deck.orchestrator(a, db));
+            let canonical = json!(["prompt", thread, text]).to_string();
+            match db.prior(session, &r.id, &canonical) {
+                Ok(Prior::Same(v)) => return ok(v),
+                Ok(Prior::Other) => return fail("stale"),
+                Ok(Prior::None) => (),
+                Err(_) => return fail("storage"),
+            }
+            match deck.submit(a, db, c, &thread, text, Some((session, &r.id, &canonical))) {
+                Ok(v) => ok(v),
+                Err((code, message)) => error_with(&r.id, code, &message),
+            }
+        }
+        _ => {
+            if !allowed {
+                return fail("forbidden");
+            }
+            let thread = args
+                .thread
+                .clone()
+                .unwrap_or_else(|| deck.orchestrator(a, db));
+            match deck.answer_of(a, db, &thread, args.turn.as_deref()) {
+                Some(v) => ok(v),
+                None => fail("not_found"),
+            }
+        }
+    }
 }
 /// The `koyori` MCP server's calls: list agents, start subagents, read results.
 fn agent_call(
@@ -680,6 +822,33 @@ pub async fn call(path: &Path, name: &str, args: &str, id: String) -> Result<Val
         use std::io::Write;
         writeln!(stdout(), "{}", v["result"])?;
     }
+}
+/// `koyori overseers`: every open session's orchestrators, as one JSON
+/// array; each session answers for its own on its socket.
+pub async fn overseers(base: &Path) -> Result<()> {
+    let mut rows: Vec<Value> = vec![];
+    for entry in fs::read_dir(base)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "sock") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        match timeout(WAIT, call(&path, "overseers", "{}", engine::id())).await {
+            Ok(Ok(v)) if v["ok"] == true && v["result"]["session"] == name => {
+                if let Some(list) = v["result"]["orchestrators"].as_array() {
+                    rows.extend(list.iter().cloned());
+                }
+            }
+            _ => eprintln!("{}", json!({"code":"unavailable","session":name})),
+        }
+    }
+    rows.sort_by(|a, b| {
+        (a["session"].as_str(), a["tab"].as_u64()).cmp(&(b["session"].as_str(), b["tab"].as_u64()))
+    });
+    println!("{}", json!(rows));
+    Ok(())
 }
 pub async fn list(base: &Path) -> Result<()> {
     let mut rows = vec![];

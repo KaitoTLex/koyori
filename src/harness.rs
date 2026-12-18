@@ -21,21 +21,30 @@ pub struct Known {
     /// koyori can drive it today.
     pub adapter: bool,
 }
+/// In the default boot order (Provider::BOOT).
 pub const KNOWN: [Known; 5] = [
+    Known {
+        name: "opencode",
+        label: "OpenCode",
+        install: "curl -fsSL https://opencode.ai/install | bash",
+        login: "run `opencode auth login`",
+        extra: &[".opencode/bin", "bin"],
+        adapter: true,
+    },
+    Known {
+        name: "dsh",
+        label: "DeepSeek Harness",
+        install: "npm install --global --prefix \"$HOME/.local\" @deepseek-ai/dsh",
+        login: "set DEEPSEEK_API_KEY, or run `dsh web` once and save a key",
+        extra: &[".npm-global/bin"],
+        adapter: true,
+    },
     Known {
         name: "claude",
         label: "Claude Code",
         install: "curl -fsSL https://claude.ai/install.sh | bash",
         login: "run `claude` once and sign in",
         extra: &[".claude/local"],
-        adapter: true,
-    },
-    Known {
-        name: "agy",
-        label: "Antigravity",
-        install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        login: "run `agy login`",
-        extra: &[],
         adapter: true,
     },
     Known {
@@ -48,20 +57,12 @@ pub const KNOWN: [Known; 5] = [
         adapter: true,
     },
     Known {
-        name: "dsh",
-        label: "DeepSeek Harness",
-        install: "npm install --global --prefix \"$HOME/.local\" @deepseek-ai/dsh",
-        login: "set DEEPSEEK_API_KEY, or run `dsh web` once and save a key",
-        extra: &[".npm-global/bin"],
+        name: "agy",
+        label: "Antigravity",
+        install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        login: "run `agy login`",
+        extra: &[],
         adapter: true,
-    },
-    Known {
-        name: "opencode",
-        label: "OpenCode",
-        install: "curl -fsSL https://opencode.ai/install | bash",
-        login: "run `opencode auth login`",
-        extra: &[".opencode/bin", "bin"],
-        adapter: false,
     },
 ];
 pub fn known(name: &str) -> Option<&'static Known> {
@@ -161,6 +162,17 @@ pub fn run_installer(k: &Known) -> Result<String> {
     })
 }
 pub fn list(cfg: &config::Config) -> Result<()> {
+    // koyori's own agent leads the boot order when it has a backend.
+    println!(
+        "{:<9}{}  {}",
+        "direct",
+        direct::summary(cfg),
+        match (direct::usable(cfg), direct::bootable(cfg)) {
+            (true, true) => "ready",
+            (true, false) => "ready once a model is picked in /model",
+            _ => "no backend",
+        }
+    );
     for (k, found) in scan(cfg) {
         match found {
             Some(p) => {
@@ -186,7 +198,11 @@ pub fn list(cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 pub fn install_cli(cfg: &config::Config, name: &str, yes: bool) -> Result<()> {
-    let k = known(name).context("unknown harness; choose claude, agy, codex, dsh or opencode")?;
+    ensure!(
+        name != "direct",
+        "Direct is koyori's own agent: nothing to install. It runs on a logged-in Claude Code or OpenCode, or an API key added with /connect"
+    );
+    let k = known(name).context("unknown harness; choose opencode, dsh, claude, codex or agy")?;
     if let Some(p) = find(name, configured(cfg, name)) {
         println!("{} is already installed: {}", k.label, p.display());
         if p.canonicalize()?.starts_with("/nix/store") {

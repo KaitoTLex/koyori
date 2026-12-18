@@ -29,14 +29,7 @@ fn is_yes(b: &bool) -> bool {
     *b
 }
 pub fn provider(harness: &str) -> Option<Provider> {
-    Some(match harness {
-        "claude" => Provider::Claude,
-        "agy" => Provider::Agy,
-        "codex" => Provider::Codex,
-        "dsh" => Provider::Dsh,
-        "fake" => Provider::Fake,
-        _ => return None,
-    })
+    Provider::named(harness)
 }
 fn word(s: &str) -> bool {
     (1..=24).contains(&s.len())
@@ -66,7 +59,7 @@ impl Agent {
         );
         ensure!(
             provider(&self.harness).is_some(),
-            "agent {}: harness must be claude, codex, agy, dsh or fake",
+            "agent {}: harness must be direct, opencode, dsh, claude, codex, agy or fake",
             self.name
         );
         provider::Options {
@@ -109,13 +102,15 @@ impl Agent {
             return Some("disabled");
         }
         let p = self.provider();
-        if p != Provider::Fake {
-            let configured = (p == Provider::Claude)
-                .then_some(cfg.claude.path.as_deref())
-                .flatten();
-            if harness::find(p.name(), configured).is_none() {
-                return Some("not installed");
-            }
+        if !p.ready(cfg) {
+            return Some(if p == Provider::Direct {
+                "no backend"
+            } else {
+                "not installed"
+            });
+        }
+        if p == Provider::Direct && self.model.is_none() && !direct::bootable(cfg) {
+            return Some("no model picked");
         }
         if let (Some(r), Some(m)) = (&self.route, &self.model)
             && provider::Gateway::select(cfg, r, m).is_err()
@@ -128,22 +123,21 @@ impl Agent {
         provider::Gateway::select(cfg, self.route.as_deref()?, self.model.as_deref()?).ok()
     }
 }
-/// The configured roster, else one agent per installed harness; DeepSeek
-/// Harness comes last, so it runs new sessions when none of the others is there.
+/// The configured roster, else one agent per ready harness in the default
+/// boot order: Direct (koyori's own agent, when it has a backend), then
+/// OpenCode, DeepSeek Harness, Claude Code, Codex and Antigravity.
 pub fn roster(cfg: &config::Config) -> Vec<Agent> {
     if !cfg.agents.is_empty() {
         return cfg.agents.clone();
     }
-    let mut out = vec![];
-    for name in ["claude", "codex", "agy", "dsh"] {
-        let configured = (name == "claude")
-            .then_some(cfg.claude.path.as_deref())
-            .flatten();
-        if harness::find(name, configured).is_some() {
-            out.push(Agent::new(name, name));
-        }
-    }
-    out
+    Provider::BOOT
+        .into_iter()
+        .filter(|p| match p {
+            Provider::Direct => direct::bootable(cfg),
+            p => p.ready(cfg),
+        })
+        .map(|p| Agent::new(p.name(), p.name()))
+        .collect()
 }
 /// Ready agents in boot order, with their 1-based slot.
 pub fn ready(cfg: &config::Config) -> Vec<(usize, Agent)> {

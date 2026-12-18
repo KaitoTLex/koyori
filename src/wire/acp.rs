@@ -1,11 +1,12 @@
 //! Agent Client Protocol (JSON-RPC 2.0, one object per line) for Antigravity
-//! (`agy acp`) and DeepSeek Harness (`dsh --profile acp`). Like the Claude
-//! adapter, one process per prompt: initialize, resume or load the thread's
-//! session or create one, prompt, stream updates, and close the session when
-//! the agent offers that. koyori offers no filesystem or terminal methods; the
-//! agent asks before acting and each request is answered once with one of the
-//! options it offered.
+//! (`agy acp`), DeepSeek Harness (`dsh --profile acp`) and OpenCode
+//! (`opencode acp`). Like the Claude adapter, one process per prompt:
+//! initialize, resume or load the thread's session or create one, prompt,
+//! stream updates, and close the session when the agent offers that. koyori
+//! offers no filesystem or terminal methods; the agent asks before acting and
+//! each request is answered once with one of the options it offered.
 use super::*;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -28,16 +29,26 @@ pub struct Acp {
     /// The effort asked for, and the session's config options as last reported.
     effort: Option<String>,
     options: V,
-    /// Antigravity or DeepSeek Harness.
+    /// Antigravity, DeepSeek Harness or OpenCode.
     harness: Provider,
     /// The agent offers `session/close`: the turn ends by closing the session.
     close: bool,
+    /// The route line's mode, for the line naming the model that ran.
+    mode: String,
+    /// The thread's cost so far: OpenCode reports the session's in total.
+    spent: f64,
+    /// Tool calls announced by name only, drawn once their input arrives.
+    waiting: HashMap<String, V>,
 }
 /// How each ACP agent starts: its arguments, and the flag that skips its
-/// permission prompts (DeepSeek Harness has none: koyori answers for it).
+/// permission prompts (DeepSeek Harness and OpenCode have none over ACP:
+/// koyori answers for them).
 fn launch_args(p: Provider) -> (&'static [&'static str], Option<&'static str>) {
     match p {
         Provider::Dsh => (&["--profile", "acp"], None),
+        Provider::OpenCode => (&["acp"], None),
+        // koyori's own agent: koyori answers its requests when prompts are skipped.
+        Provider::Direct => (&["agent"], None),
         _ => (
             &["acp", "--disable-telemetry"],
             Some("--dangerously-skip-permissions"),
@@ -48,11 +59,43 @@ fn launch_args(p: Provider) -> (&'static [&'static str], Option<&'static str>) {
 fn login_hint(p: Provider) -> &'static str {
     match p {
         Provider::Dsh => " · set DEEPSEEK_API_KEY, or save a key with `dsh web` in a terminal",
+        // `opencode acp` runs a private server, which never loads the keys
+        // `opencode service set env` gave OpenCode's own background service.
+        Provider::OpenCode => {
+            " · run `opencode auth login` in a terminal, or export the provider's key (e.g. BIFROST_API_KEY) where koyori starts, then `koyori service restart`; keys set with `opencode service set env` don't reach `opencode acp`"
+        }
+        // Direct's own errors say which login or key to fix.
+        Provider::Direct => "",
         _ => " · run `agy login` in a terminal",
     }
 }
-/// A `select` config option and its (value, name) choices.
-fn select(options: &V, pick: impl Fn(&V) -> bool) -> Option<(String, Vec<(String, String)>)> {
+/// OpenCode's inline config for a turn that doesn't skip prompts: the user's
+/// own `OPENCODE_CONFIG_CONTENT`, if any, then rules that make file edits
+/// and shell commands ask. OpenCode loads it above the user's and project
+/// config files and takes the last matching rule, so these win over a
+/// blanket allow; rules set for one agent and approvals saved as "always"
+/// still apply.
+fn opencode_asks(own: Option<&str>) -> Result<String> {
+    let mut doc = match own.filter(|c| !c.trim().is_empty()) {
+        Some(c) => serde_json::from_str::<V>(c)
+            .ok()
+            .filter(|d| d.is_object() && (d["permissions"].is_null() || d["permissions"].is_array()))
+            .context("OPENCODE_CONFIG_CONTENT isn't a JSON object koyori can add its ask rules to · unset it, or skip permission prompts")?,
+        None => json!({}),
+    };
+    let mut rules = doc["permissions"].as_array().cloned().unwrap_or_default();
+    for action in ["edit", "shell"] {
+        rules.push(json!({"action":action,"resource":"*","effect":"ask"}));
+    }
+    doc["permissions"] = json!(rules);
+    Ok(doc.to_string())
+}
+/// A `select` config option and up to `limit` of its (value, name) choices.
+fn select(
+    options: &V,
+    limit: usize,
+    pick: impl Fn(&V) -> bool,
+) -> Option<(String, Vec<(String, String)>)> {
     let o = options
         .as_array()?
         .iter()
@@ -68,24 +111,50 @@ fn select(options: &V, pick: impl Fn(&V) -> bool) -> Option<(String, Vec<(String
             Some(group) => group.iter().collect(),
             None => vec![x],
         })
-        .take(32)
+        .take(limit)
         .filter_map(|x| {
             let value = x["value"].as_str().filter(|v| v.len() <= 128)?;
-            Some((value.to_owned(), plain(&x["name"], 40)))
+            Some((value.to_owned(), plain(&x["name"], 60)))
         })
         .collect();
     (!values.is_empty()).then(|| (id.to_owned(), values))
 }
 /// The session's reasoning level selector (DeepSeek Harness calls it
-/// `reasoning_effort`).
+/// `reasoning_effort`, OpenCode `effort`: the variants of its model).
 fn thought_level(options: &V) -> Option<(String, Vec<(String, String)>)> {
-    select(options, |o| {
+    select(options, 32, |o| {
         o["category"] == "thought_level" || o["id"] == "reasoning_effort"
     })
 }
 /// The session's model selector, for agents that offer models as an option.
+/// OpenCode lists every model of every configured provider there.
 fn model_option(options: &V) -> Option<(String, Vec<(String, String)>)> {
-    select(options, |o| o["category"] == "model")
+    select(options, catalog::MODELS, |o| o["category"] == "model")
+}
+/// OpenCode announces a tool call by its tool's name before the input
+/// arrives (a shell's command, a file's path); such a call is drawn once an
+/// update brings them.
+fn bare(u: &V) -> bool {
+    u["name"]
+        .as_str()
+        .is_some_and(|n| u["title"].as_str() == Some(n))
+        && (u["kind"] == "execute" || u["locations"].as_array().is_none_or(Vec::is_empty))
+}
+/// What a tool call acts on: its title, or for a call titled by its tool's
+/// name, its first location, relative to the project when inside it.
+fn tool_target(u: &V, cwd: &str) -> String {
+    let title = plain(&u["title"], 160);
+    let named = u["name"].as_str().is_some_and(|n| n == title);
+    match u["locations"][0]["path"].as_str() {
+        Some(p) if named => {
+            let p = p
+                .strip_prefix(cwd)
+                .and_then(|r| r.strip_prefix('/'))
+                .unwrap_or(p);
+            plain(&json!(p), 160)
+        }
+        _ => title,
+    }
 }
 /// The model that selector has chosen.
 fn current_model(options: &V) -> Option<&str> {
@@ -96,7 +165,12 @@ fn current_model(options: &V) -> Option<&str> {
         .as_str()
 }
 /// The ACP agent's executable and the session identity pinned to a thread.
+/// Direct is koyori itself; its conversations live in koyori's state, so its
+/// key names no executable and a rebuild keeps the thread.
 pub fn identity(p: Provider) -> Result<(PathBuf, String)> {
+    if p == Provider::Direct {
+        return Ok((env::current_exe()?, json!(["direct"]).to_string()));
+    }
     let path = harness::find(p.name(), None)
         .with_context(|| format!("{} missing · /connect installs it", p.label()))?
         .canonicalize()?;
@@ -188,13 +262,15 @@ impl Run {
         if let Some(flag) = bypass.filter(|_| skip) {
             cmd.arg(flag);
         }
-        // DeepSeek Harness reads its key and its home from the environment.
-        if harness == Provider::Dsh {
-            for k in ["DEEPSEEK_API_KEY", "DSH_HOME"] {
-                if let Some(v) = env::var_os(k) {
-                    cmd.env(k, v);
-                }
-            }
+        // DeepSeek Harness reads its key and home from the environment,
+        // OpenCode its config and the provider keys its config names.
+        cmd.envs(harness.passed_env());
+        // OpenCode allows everything its config doesn't restrict. Unless the
+        // turn skips prompts, its edits and commands must ask, so they reach
+        // the review card and the Plan lane can decline them.
+        if harness == Provider::OpenCode && !skip {
+            let own = env::var("OPENCODE_CONFIG_CONTENT").ok();
+            cmd.env("OPENCODE_CONFIG_CONTENT", opencode_asks(own.as_deref())?);
         }
         let servers = match &launch.mcp {
             Some(m) => json!([{"name":"koyori","command":m.exe,"args":["mcp"],
@@ -245,9 +321,22 @@ impl Run {
                 options: V::Null,
                 harness,
                 close: false,
+                mode: launch.mode(),
+                spent: launch.spent,
+                waiting: HashMap::new(),
             }),
             codex: None,
         })
+    }
+    /// A second route line once the session says which model runs: the
+    /// model behind "default", or the default behind a model not offered.
+    /// The transcript's footer takes the last route line.
+    fn ran(&mut self, db: &mut Store, model: &str) -> Result<()> {
+        let a = self.acp();
+        let line = format!("{} · {} · {}\n", a.harness.name(), model, a.mode);
+        let answer = &db.history().last().context("no turn")?.answer;
+        let lead = if answer.ends_with('\n') { "" } else { "\n" };
+        self.emit(db, "route", &format!("{lead}{line}"))
     }
     /// Close the session when the agent offers it, so it saves the turn
     /// before the process goes; then the turn is done.
@@ -273,30 +362,72 @@ impl Run {
         Ok(true)
     }
     /// Select the thread's model: through `session/set_model` when the agent
-    /// lists models, or its model config option. False when not offered.
+    /// lists models, or its model config option; a resumed session may have
+    /// it already. False when not offered.
     fn pick_model(&mut self, session: &V) -> Result<bool> {
         let Some(want) = self.acp().model.clone() else {
             return Ok(false);
         };
+        let options = self.acp().options.clone();
+        let current = session["models"]["currentModelId"]
+            .as_str()
+            .or_else(|| current_model(&options))
+            == Some(want.as_str());
         let listed = session["models"]["availableModels"]
             .as_array()
             .is_some_and(|a| a.iter().any(|x| x["modelId"] == want.as_str()));
         let id = self.native.clone();
-        if listed {
+        if current {
+            // Nothing to send; the effort follows.
+        } else if listed {
             self.call("session/set_model", json!({"sessionId":id,"modelId":want}))?;
-        } else if let Some((option, _)) = model_option(&self.acp().options)
-            .filter(|(_, values)| values.iter().any(|v| v.0 == want))
-        {
+            self.acp().phase = Phase::Model;
+        } else if let Some((option, _)) = model_option(&options).filter(|(_, values)| {
+            // Direct takes any BACKEND/MODEL and says why when it can't.
+            self.acp
+                .as_ref()
+                .is_some_and(|a| a.harness == Provider::Direct)
+                || values.iter().any(|v| v.0 == want)
+        }) {
             self.call(
                 "session/set_config_option",
                 json!({"sessionId":id,"configId":option,"value":want}),
             )?;
+            self.acp().phase = Phase::Model;
         } else {
             return Ok(false);
         }
         self.stats.model = Some(want);
-        self.acp().phase = Phase::Model;
         Ok(true)
+    }
+    /// Token use from the prompt's reply, when the agent reports it.
+    fn usage(&mut self, db: &mut Store, u: &V) -> Result<()> {
+        let (Some(input), Some(output)) = (u["inputTokens"].as_u64(), u["outputTokens"].as_u64())
+        else {
+            return Ok(());
+        };
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        self.stats.input = input;
+        self.stats.output = output;
+        self.stats.cache = n("cachedReadTokens") + n("cachedWriteTokens");
+        self.emit(db, "usage", &format!("\n{input} in / {output} out"))
+    }
+    /// The `Tool …` line for a call, and its observation.
+    fn tool_line(&mut self, db: &mut Store, key: String, u: &V) -> Result<()> {
+        ensure!(self.tools.len() < 4096, "too many tool calls");
+        if key.is_empty() || !self.tools.insert(key.clone()) {
+            return Ok(());
+        }
+        let target = tool_target(u, &self.acp().cwd);
+        let mut fact = json!({"name":plain(&u["kind"], 32),"id":key});
+        match u["locations"][0]["path"].as_str() {
+            Some(p) if p.len() <= 2048 => fact["target"] = json!(p),
+            _ if !target.is_empty() => fact["target"] = json!(target),
+            _ => (),
+        }
+        db.record("observation", &fact.to_string())?;
+        let label = tool_label(u["kind"].as_str().unwrap_or_default(), &target);
+        self.emit(db, "tool", &format!("\nTool {label} {key}\n"))
     }
     /// Set the reasoning level when one was asked for and the agent offers
     /// one, then prompt.
@@ -479,7 +610,7 @@ impl Run {
                                 .as_array()
                                 .into_iter()
                                 .flatten()
-                                .take(200)
+                                .take(catalog::MODELS)
                                 .filter_map(|m| {
                                     Some((m["modelId"].as_str()?.to_owned(), plain(&m["name"], 60)))
                                 })
@@ -490,16 +621,25 @@ impl Run {
                             if !list.is_empty() {
                                 let _ = catalog::remember(self.acp().harness.name(), &list);
                             }
-                            // A requested model applies when the agent offers it.
+                            // A requested model applies when the agent offers it;
+                            // otherwise the footer names the one that runs.
                             if self.pick_model(r)? {
-                                continue;
-                            }
-                            if let Some(m) = self.acp().model.clone() {
+                                if self.acp().phase == Phase::Model {
+                                    continue;
+                                }
+                            } else if let Some(m) = self.acp().model.clone() {
+                                let now = self.stats.model.clone();
+                                self.ran(db, now.as_deref().unwrap_or("default"))?;
                                 self.emit(
                                     db,
                                     "item.delta",
-                                    &format!("(model {m} not offered; using the default)\n"),
+                                    &format!(
+                                        "(model {m} not offered; using {})\n",
+                                        now.as_deref().unwrap_or("the default")
+                                    ),
                                 )?;
+                            } else if let Some(m) = self.stats.model.clone() {
+                                self.ran(db, &m)?;
                             }
                             self.effort(db)?;
                         }
@@ -518,6 +658,7 @@ impl Run {
                                 }
                                 _ => (),
                             }
+                            self.usage(db, &r["usage"])?;
                             if self.close(db)? {
                                 return Ok(true);
                             }
@@ -538,6 +679,17 @@ impl Run {
                             || v["params"]["sessionId"].as_str() == self.native.as_deref())
                     {
                         self.acp().options = u["configOptions"].clone();
+                        // Direct names the model that answers once its backend says.
+                        if phase == Phase::Prompt
+                            && self.acp().harness == Provider::Direct
+                            && let Some(m) =
+                                current_model(&u["configOptions"]).map(|m| plain(&json!(m), 80))
+                            && self.stats.model.as_deref() != Some(m.as_str())
+                        {
+                            self.flush(db, &mut chunk)?;
+                            self.ran(db, &m)?;
+                            self.stats.model = Some(m);
+                        }
                         continue;
                     }
                     // A loaded session replays its history first; only this turn counts.
@@ -563,25 +715,36 @@ impl Run {
                             ensure!(self.thought.len() <= 262144, "answer limit");
                         }
                         Some("tool_call") => {
-                            self.flush(db, &mut chunk)?;
                             let key = tool_id(&u["toolCallId"]);
-                            ensure!(self.tools.len() < 4096, "too many tool calls");
-                            if key.is_empty() || !self.tools.insert(key.clone()) {
+                            if bare(u) {
+                                let a = self.acp();
+                                if !key.is_empty() && a.waiting.len() < 4096 {
+                                    a.waiting.insert(key, u.clone());
+                                }
                                 continue;
                             }
-                            let title = plain(&u["title"], 160);
-                            let mut fact = json!({"name":plain(&u["kind"], 32),"id":key});
-                            match u["locations"][0]["path"].as_str() {
-                                Some(p) if p.len() <= 2048 => fact["target"] = json!(p),
-                                _ if !title.is_empty() => fact["target"] = json!(title),
-                                _ => (),
-                            }
-                            db.record("observation", &fact.to_string())?;
-                            let label = tool_label(u["kind"].as_str().unwrap_or_default(), &title);
-                            self.emit(db, "tool", &format!("\nTool {label} {key}\n"))?;
+                            self.flush(db, &mut chunk)?;
+                            self.tool_line(db, key, u)?;
                         }
                         Some("tool_call_update") => {
                             let key = tool_id(&u["toolCallId"]);
+                            // A call announced by name alone is drawn with the
+                            // first update that says more, or when it ends.
+                            if let Some(mut call) = self.acp().waiting.remove(&key) {
+                                for (k, x) in u.as_object().into_iter().flatten() {
+                                    if !x.is_null() {
+                                        call[k] = x.clone();
+                                    }
+                                }
+                                if bare(&call)
+                                    && !matches!(u["status"].as_str(), Some("completed" | "failed"))
+                                {
+                                    self.acp().waiting.insert(key, call);
+                                    continue;
+                                }
+                                self.flush(db, &mut chunk)?;
+                                self.tool_line(db, key.clone(), &call)?;
+                            }
                             if let Some(status @ ("completed" | "failed")) = u["status"].as_str()
                                 && self.tools.contains(&key)
                             {
@@ -627,6 +790,24 @@ impl Run {
                                     "observation",
                                     &json!({"name":"TodoWrite","id":id,"todos":todos}).to_string(),
                                 )?;
+                            }
+                        }
+                        // The context in use and the model's window; the cost is
+                        // the session's so far, so this turn's share is the rest.
+                        Some("usage_update") => {
+                            if let Some(used) = u["used"].as_u64() {
+                                self.stats.context = Some(used);
+                            }
+                            if let Some(size) = u["size"].as_u64().filter(|s| *s > 0) {
+                                self.stats.window = Some(size);
+                            }
+                            if u["cost"]["currency"] == "USD"
+                                && let Some(total) = u["cost"]["amount"]
+                                    .as_f64()
+                                    .filter(|c| c.is_finite() && *c >= 0.0)
+                            {
+                                let spent = self.acp().spent;
+                                self.stats.cost = Some((total - spent).max(0.0));
                             }
                         }
                         _ => (),
@@ -686,7 +867,25 @@ impl Run {
                         _ => (kind, json!({"title":title})),
                     };
                     let flags = self.monitor.check(db, gate, &rid, &input, true)?;
-                    let mut detail = ascii(p)?;
+                    // OpenCode previews an edit as the whole file before and
+                    // after; the call's own input, which the card shows, says
+                    // what changes.
+                    let mut shown = p.clone();
+                    if self.acp().harness == Provider::OpenCode && tool["rawInput"].is_object() {
+                        for c in shown["toolCall"]["content"]
+                            .as_array_mut()
+                            .into_iter()
+                            .flatten()
+                            .filter(|c| c["type"] == "diff")
+                        {
+                            for k in ["oldText", "newText"] {
+                                if let Some(n) = c[k].as_str().map(|s| s.chars().count()) {
+                                    c[k] = json!(format!("({n} characters)"));
+                                }
+                            }
+                        }
+                    }
+                    let mut detail = ascii(&shown)?;
                     if !flags.is_empty() {
                         detail = format!("Gate: {flags} | {detail}");
                     }
@@ -757,5 +956,69 @@ mod tests {
         assert_eq!(tool_label("execute", "cargo test"), "Run cargo test");
         assert_eq!(tool_label("edit", "Write notes.md"), "Write notes.md");
         assert_eq!(tool_label("other", ""), "Call");
+    }
+    #[test]
+    fn opencode_tool_calls() {
+        // Announced by the tool's name; drawn once the input says more.
+        let first = json!({"name":"read","title":"read","kind":"read","locations":[]});
+        assert!(bare(&first));
+        let shell =
+            json!({"name":"shell","title":"shell","kind":"execute","locations":[{"path":"/p"}]});
+        assert!(bare(&shell));
+        let read = json!({"name":"read","title":"read","kind":"read","locations":[{"path":"/p/src/a.rs"}]});
+        assert!(!bare(&read));
+        assert_eq!(tool_target(&read, "/p"), "src/a.rs");
+        assert_eq!(
+            tool_target(
+                &json!({"name":"read","title":"read","locations":[{"path":"/q/b.rs"}]}),
+                "/p"
+            ),
+            "/q/b.rs"
+        );
+        let run = json!({"name":"shell","title":"cargo test","kind":"execute","locations":[{"path":"/p"}]});
+        assert!(!bare(&run));
+        assert_eq!(tool_target(&run, "/p"), "cargo test");
+        // Other agents send no name: as before.
+        let agy = json!({"title":"Read foo.rs","kind":"read","locations":[{"path":"foo.rs"}]});
+        assert!(!bare(&agy) && tool_target(&agy, "/p") == "Read foo.rs");
+    }
+    #[test]
+    fn opencode_asks_before_edits_and_commands() {
+        let asks = json!([{"action":"edit","resource":"*","effect":"ask"},{"action":"shell","resource":"*","effect":"ask"}]);
+        let plain: V = serde_json::from_str(&opencode_asks(None).unwrap()).unwrap();
+        assert_eq!(plain, json!({"permissions":asks}));
+        assert_eq!(
+            opencode_asks(Some(" ")).unwrap(),
+            opencode_asks(None).unwrap()
+        );
+        // The user's own inline config stays, its rules first: koyori's come last and win.
+        let own = r#"{"model":"bifrost/x","permissions":[{"action":"read","resource":"*.pem","effect":"deny"}]}"#;
+        let merged: V = serde_json::from_str(&opencode_asks(Some(own)).unwrap()).unwrap();
+        assert_eq!(merged["model"], "bifrost/x");
+        assert_eq!(merged["permissions"][0]["effect"], "deny");
+        assert_eq!(
+            merged["permissions"].as_array().unwrap()[1..],
+            asks.as_array().unwrap()[..]
+        );
+        for bad in ["{oops", "[1]", r#"{"permissions":{"edit":"allow"}}"#] {
+            assert!(opencode_asks(Some(bad)).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn model_options_keep_every_model() {
+        let models: Vec<V> = (0..400)
+            .map(|i| json!({"value":format!("p/m{i}"),"name":format!("M{i}")}))
+            .collect();
+        let options = json!([{"id":"model","category":"model","type":"select","currentValue":"p/m0","options":models},
+            {"id":"effort","category":"thought_level","type":"select","currentValue":"default",
+             "options":[{"value":"high","name":"High"},{"value":"max","name":"Max"},{"value":"default","name":"Default"}]}]);
+        let (id, values) = model_option(&options).unwrap();
+        assert_eq!((id.as_str(), values.len()), ("model", 400));
+        assert_eq!(current_model(&options), Some("p/m0"));
+        // OpenCode's variants: "default" has no rank and is never picked for a level.
+        let (id, values) = thought_level(&options).unwrap();
+        assert_eq!(id, "effort");
+        assert_eq!(nearest("xhigh", &values).as_deref(), Some("high"));
+        assert_eq!(nearest("low", &values).as_deref(), Some("high"));
     }
 }

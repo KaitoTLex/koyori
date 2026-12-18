@@ -7,7 +7,99 @@ pub enum Mutation<'a> {
     Add(&'a str),
     Interrupt(&'a str),
 }
+/// What a control request ID already holds in this session.
+#[derive(Debug, PartialEq)]
+pub enum Prior {
+    None,
+    /// The same request: its receipt.
+    Same(Value),
+    /// Another request under the same ID.
+    Other,
+}
 impl Store {
+    /// The receipt kept for `request` in `session`, if any, against the
+    /// canonical bytes of the request now asked.
+    pub fn prior(&self, session: &str, request: &str, canonical: &str) -> Result<Prior> {
+        let old: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT canonical,response FROM receipts WHERE session=? AND request=? AND expires>unixepoch()",
+                [session, request],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match old {
+            None => Prior::None,
+            Some((c, response)) if c == canonical => Prior::Same(serde_json::from_str(&response)?),
+            Some(_) => Prior::Other,
+        })
+    }
+    /// Keep a receipt for an effect that lives in memory, such as a prompt
+    /// queued behind a running turn. None when the ID holds another request.
+    pub fn keep(
+        &mut self,
+        session: &str,
+        request: &str,
+        canonical: &str,
+        response: &Value,
+    ) -> Result<Option<Value>> {
+        let tx = self.db.transaction_with_behavior(Immediate)?;
+        tx.execute("DELETE FROM receipts WHERE expires<=unixepoch()", [])?;
+        let old: Option<(String, String)> = tx
+            .query_row(
+                "SELECT canonical,response FROM receipts WHERE session=? AND request=?",
+                [session, request],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((c, kept)) = old {
+            return Ok((c == canonical)
+                .then(|| serde_json::from_str(&kept))
+                .transpose()?);
+        }
+        tx.execute(
+            "INSERT INTO receipts VALUES(?,?,?,?,unixepoch()+86400)",
+            params![session, request, canonical, response.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(Some(response.clone()))
+    }
+    /// `send`, with the request's receipt in the same transaction as the
+    /// turn's start: `{"state":"sent","thread","turn","seq"}`.
+    pub fn send_receipted(
+        &mut self,
+        text: &str,
+        session: &str,
+        request: &str,
+        canonical: &str,
+    ) -> Result<Value> {
+        ensure!(!self.held()?, "Gate pending: review Inbox");
+        ensure!(self.checkpoint != "pending", "checkpoint still pending");
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 65536,
+            "invalid prompt"
+        );
+        let kept = self
+            .record_with("turn.started", text, Some((session, request, canonical)))?
+            .ok_or_else(|| anyhow::anyhow!("no receipt"))?;
+        if let Err(e) = self.capture("before") {
+            self.record("turn.finished", "blocked")?;
+            return Err(e);
+        }
+        Ok(kept)
+    }
+    /// When this thread's latest event happened, in milliseconds since the
+    /// epoch; None before any.
+    pub fn last_at(&self) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT CAST(at AS INTEGER) FROM events WHERE thread=? ORDER BY seq DESC LIMIT 1",
+                [&self.thread],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
     pub fn database_id(&self) -> Result<String> {
         Ok(self
             .db

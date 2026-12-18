@@ -13,7 +13,7 @@ pub struct Entry {
 }
 pub struct Fetch {
     pub route: String,
-    /// Set when the list comes from a harness CLI (Codex, Antigravity).
+    /// Set when the list comes from a harness CLI (OpenCode, Codex, Antigravity).
     pub harness: Option<Provider>,
     rx: mpsc::Receiver<std::result::Result<(Vec<Entry>, String), String>>,
 }
@@ -28,7 +28,12 @@ impl Fetch {
         std::thread::spawn(move || {
             let result = (|| -> Result<(Vec<Entry>, String)> {
                 let cfg = config::load()?;
-                let r = cfg.gateways.get(&name).context("unknown gateway")?;
+                // A provider Direct reaches with a key from the environment.
+                let env = direct::env_route(&cfg, &name);
+                let r = match cfg.gateways.get(&name) {
+                    Some(r) => r,
+                    None => env.as_ref().context("unknown gateway")?,
+                };
                 let declared: Vec<&String> = r.declared_models().collect();
                 let v = r.catalog(&name, &cache()?.join("catalogs"))?;
                 let mut out: Vec<Entry> = v["models"]
@@ -60,11 +65,26 @@ impl Fetch {
         }
     }
     /// Ask a harness CLI for its models without starting a turn: Codex's
-    /// app-server `model/list`, or the models Antigravity offers a new ACP session.
+    /// app-server `model/list`, `opencode models`, or the models Antigravity
+    /// offers a new ACP session.
     pub fn harness(p: Provider, cwd: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = list(p, &cwd).map(|models| {
+                // A bare list of IDs keeps the names its sessions gave.
+                let names: std::collections::HashMap<String, String> =
+                    known(p.name()).into_iter().collect();
+                let models: Vec<(String, String)> = models
+                    .into_iter()
+                    .map(|(id, name)| {
+                        let name = if name.is_empty() {
+                            names.get(&id).cloned().unwrap_or_default()
+                        } else {
+                            name
+                        };
+                        (id, name)
+                    })
+                    .collect();
                 let _ = remember(p.name(), &models);
                 let rows = models
                     .into_iter()
@@ -92,7 +112,11 @@ impl Fetch {
         }
     }
 }
-/// One short JSON-RPC exchange with a harness CLI, bounded to 20 seconds.
+/// Most models a harness lists that koyori keeps (OpenCode lists every model
+/// of every provider it is configured for).
+pub const MODELS: usize = 1000;
+/// One short exchange with a harness CLI, bounded to 20 seconds: JSON-RPC,
+/// or for OpenCode the lines of `opencode models`.
 fn list(p: Provider, cwd: &Path) -> Result<Vec<(String, String)>> {
     use std::io::{BufRead, BufReader, Write};
     let exe = harness::find(p.name(), None).context("not installed")?;
@@ -102,6 +126,8 @@ fn list(p: Provider, cwd: &Path) -> Result<Vec<(String, String)>> {
         "HOME",
         "PATH",
         "LANG",
+        "NIX_LD",
+        "NIX_LD_LIBRARY_PATH",
         "CODEX_HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
@@ -114,10 +140,12 @@ fn list(p: Provider, cwd: &Path) -> Result<Vec<(String, String)>> {
             cmd.env(k, v);
         }
     }
-    cmd.args(if p == Provider::Codex {
-        &["app-server"][..]
-    } else {
-        &["acp", "--disable-telemetry"][..]
+    cmd.envs(p.passed_env());
+    cmd.args(match p {
+        Provider::Codex => &["app-server"][..],
+        // A private server for this one list, not the user's own service.
+        Provider::OpenCode => &["models", "--standalone"][..],
+        _ => &["acp", "--disable-telemetry"][..],
     });
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
@@ -126,25 +154,48 @@ fn list(p: Provider, cwd: &Path) -> Result<Vec<(String, String)>> {
         .spawn()?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout)
             .lines()
             .map_while(|l| l.ok())
             .take(10000)
         {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
+            if tx.send(line).is_err() {
                 break;
             }
         }
     });
     let deadline = Instant::now() + Duration::from_secs(20);
+    if p == Provider::OpenCode {
+        drop(stdin);
+        let mut out = vec![];
+        let mut ended = false;
+        while !ended {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(line) if valid(line.trim()) && out.len() < MODELS => {
+                    out.push((line.trim().to_owned(), String::new()))
+                }
+                Ok(_) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => ended = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+        // Gone once its output ended, unless it ran out of time.
+        let _ = child.kill();
+        let _ = child.wait();
+        ensure!(ended, "no answer");
+        ensure!(!out.is_empty(), "no models listed");
+        return Ok(out);
+    }
     let wait = |id: u64| -> Result<serde_json::Value> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let v = rx.recv_timeout(left).context("no answer")?;
+            let line = rx.recv_timeout(left).context("no answer")?;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
             if v["id"] == id {
                 ensure!(
                     v["error"].is_null(),
@@ -290,7 +341,8 @@ pub const CLAUDE: &[(&str, &str)] = &[
 fn remembered(harness: &str) -> Result<PathBuf> {
     Ok(cache()?.join(format!("models-{harness}.json")))
 }
-/// Model IDs a harness reported (Antigravity's ACP session models).
+/// Model IDs a harness reported: an ACP session's models, Codex's
+/// `model/list`, `opencode models`.
 pub fn known(harness: &str) -> Vec<(String, String)> {
     remembered(harness)
         .ok()
@@ -299,7 +351,7 @@ pub fn known(harness: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
         .into_iter()
         .filter(|(id, _)| valid(id))
-        .take(200)
+        .take(MODELS)
         .collect()
 }
 /// Remember what a harness offers, for pickers.
@@ -307,7 +359,7 @@ pub fn remember(harness: &str, models: &[(String, String)]) -> Result<()> {
     let models: Vec<_> = models
         .iter()
         .filter(|(id, _)| valid(id))
-        .take(200)
+        .take(MODELS)
         .collect();
     if models.is_empty() || known(harness).iter().eq(models.iter().copied()) {
         return Ok(());

@@ -659,11 +659,19 @@ pub fn color(c: Rgb, like: Color) -> Color {
     }
     Color::Rgb(byte(c.0), byte(c.1), byte(c.2))
 }
-/// The terminal's own background, which koyori leaves alone and doesn't
-/// know: estimated halfway from the raised surface toward black (white for a
-/// light palette), near enough to fade a glyph over.
+/// The xterm-256 color nearest `c` among those `ok` accepts.
+pub fn nearest_where(c: Rgb, ok: impl Fn(Rgb) -> bool) -> Option<Color> {
+    let distance = |x: Rgb| (x.0 - c.0).powi(2) + (x.1 - c.1).powi(2) + (x.2 - c.2).powi(2);
+    (16..=255u8)
+        .filter(|i| ok(xterm(*i)))
+        .min_by(|a, b| distance(xterm(*a)).total_cmp(&distance(xterm(*b))))
+        .map(Color::Indexed)
+}
+/// The terminal's own background, which koyori leaves alone: as the
+/// terminal said (probe.rs), else estimated halfway from the raised surface
+/// toward black (white for a light palette), near enough to fade a glyph over.
 pub fn canvas(p: &Palette) -> Option<Rgb> {
-    rgb(p[0]).or_else(|| {
+    rgb(p[0]).or_else(crate::theme::told_canvas).or_else(|| {
         let raised = rgb(p[1])?;
         let light = 0.299 * raised.0 + 0.587 * raised.1 + 0.114 * raised.2 > 0.5;
         let end = if light { 1.0 } else { 0.0 };

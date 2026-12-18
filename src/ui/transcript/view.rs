@@ -61,6 +61,8 @@ fn marker(line: &str) -> Option<Marker<'_>> {
         ("agy · ", "Antigravity"),
         ("codex · ", "Codex"),
         ("dsh · ", "DeepSeek Harness"),
+        ("opencode · ", "OpenCode"),
+        ("direct · ", "Direct"),
     ] {
         let Some(rest) = line.strip_prefix(prefix) else {
             continue;
@@ -127,6 +129,7 @@ fn marker(line: &str) -> Option<Marker<'_>> {
         "Antigravity: ",
         "Codex: ",
         "DeepSeek Harness: ",
+        "OpenCode: ",
         "Fake: ",
     ] {
         if let Some(rest) = line.strip_prefix(label) {
@@ -136,12 +139,15 @@ fn marker(line: &str) -> Option<Marker<'_>> {
     None
 }
 const INDENT: usize = 3;
+/// A panel's padding on the right, as opencode's messages and tool blocks.
+const PAD: usize = 2;
 /// A tool row: indent, status mark, name, target.
 fn tool(line: &Line) -> bool {
     line.spans.len() >= 3 && matches!(line.spans[1].content.as_ref(), "⋯ " | "✓ " | "✗ ")
 }
+/// A row with nothing on it; a panel's padding row is not.
 fn blank(line: &Line) -> bool {
-    line.spans.iter().all(|s| s.content.trim().is_empty())
+    line.style.bg.is_none() && line.spans.iter().all(|s| s.content.trim().is_empty())
 }
 impl View {
     /// A reasoning block's header, as opencode's: its spinner and "Thinking"
@@ -230,6 +236,9 @@ impl View {
         spans.push(Span::styled(state, role(color)));
         Line::from(spans)
     }
+    /// The prompt as opencode's user message: a raised panel across the
+    /// width, its bar in the lane's color, padded a row above and below and
+    /// two cells each side.
     fn prompt(&mut self, t: &engine::Turn, width: usize, p: &theme::Palette) {
         let panel = Style::default().bg(p[1]);
         let bar = |color: usize| Span::styled("┃", Style::default().fg(p[color]).bg(p[1]));
@@ -240,16 +249,66 @@ impl View {
         for raw in t.prompt.split('\n') {
             let first = self.rows.lines.len();
             self.rows
-                .message(raw, width - INDENT - 1, INDENT, p, &mut fence);
+                .message(raw, width - INDENT - PAD, INDENT, p, &mut fence);
             for line in &mut self.rows.lines[first..] {
+                // The bar takes the indent's first cell; a hanging indent or a
+                // code block's rule stays after it.
+                let lead: String = line.spans[0].content.chars().skip(1).collect();
                 line.spans[0] = bar(theme::BUILD);
-                line.spans.insert(1, Span::styled("  ", panel));
+                line.spans.insert(1, Span::styled(lead, panel));
                 *line = std::mem::take(line).style(panel);
             }
         }
         self.rows
             .push(Line::from(vec![bar(theme::BUILD)]).style(panel));
         self.block = (start, self.rows.lines.len());
+    }
+    /// A block as opencode's BlockTool: a raised panel across the width whose
+    /// bar is in the canvas's color, padded as a message, a muted title, then
+    /// each entry a blank row apart. Entries are (muted, plain) text.
+    fn block_tool(
+        &mut self,
+        title: &str,
+        entries: &[(&str, &str)],
+        width: usize,
+        p: &theme::Palette,
+    ) {
+        let panel = Style::default().bg(p[1]);
+        // A bar in the canvas's color (as estimated where the terminal keeps
+        // its own) notches the panel; with an unknown canvas a cell of it
+        // does, and without colors a plain bar.
+        let notch = match (p[1], anim::canvas(p)) {
+            (Color::Reset, _) => Span::raw("┃"),
+            (raised, Some(canvas)) => Span::styled(
+                "┃",
+                Style::default().fg(anim::color(canvas, raised)).bg(raised),
+            ),
+            (_, None) => Span::styled(" ", Style::default().bg(p[0])),
+        };
+        let room = width.saturating_sub(INDENT + PAD).max(8) as u16;
+        let mut push = |text: Option<(String, Style)>| {
+            let mut spans = vec![notch.clone()];
+            if let Some((text, style)) = text {
+                spans.push(Span::styled(" ".repeat(INDENT - 1), panel));
+                spans.push(Span::styled(text, style));
+            }
+            self.rows.push(Line::from(spans).style(panel));
+        };
+        let muted = Style::default().fg(p[4]);
+        let plain = Style::default().fg(p[5]);
+        push(None);
+        push(Some((title.to_owned(), muted)));
+        for (head, body) in entries {
+            push(None);
+            for (text, style) in [(head, muted), (body, plain)] {
+                if !text.is_empty() {
+                    for row in ui::wrap(text, room) {
+                        push(Some((row, style)));
+                    }
+                }
+            }
+        }
+        push(None);
     }
     /// Recolor the running prompt block's bar for its lane.
     fn paint(&mut self, p: &theme::Palette) {
@@ -382,11 +441,16 @@ impl View {
                 Span::styled("⚠ Question · ", role(10).bold()),
                 Span::styled(clean(what), role(10)),
             ])),
-            Some(Marker::Answered(what)) => self.rows.push(Line::from(vec![
-                pad,
-                Span::styled("✓ answered ", role(11)),
-                Span::styled(clean(what), role(4)),
-            ])),
+            Some(Marker::Answered(what)) => {
+                // Answered questions, as opencode's: each question's name
+                // above its answer, in a block.
+                let what = clean(what);
+                let entries: Vec<(&str, &str)> = what
+                    .split(" · ")
+                    .map(|a| a.split_once(": ").unwrap_or(("", a)))
+                    .collect();
+                self.block_tool("# Questions", &entries, width, p);
+            }
             Some(Marker::Outcome(what, ok)) => self.rows.push(Line::from(vec![
                 pad,
                 if ok {
@@ -557,5 +621,10 @@ mod tests {
             Some(Marker::Thought("check the tests"))
         ));
         assert!(marker("claude · said · something").is_none());
+        let Some(Marker::Route(h, model, ..)) = marker("direct · openrouter/x-ai/grok · manual")
+        else {
+            panic!("no route");
+        };
+        assert_eq!((h, model), ("Direct", "openrouter/x-ai/grok"));
     }
 }

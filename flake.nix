@@ -73,7 +73,7 @@
           export HOME=$TMPDIR/private
           mkdir -m700 "$HOME"
           cd ${./.}/tests
-          for suite in packaging terminal prompt claude acp codex dsh questions mcp agents sessions service gateway composer vim keys; do
+          for suite in packaging terminal prompt direct claude acp codex dsh opencode switch questions mcp agents sessions service instructions overseers gateway composer vim keys; do
             python3 -B "$suite.py" ${bin}
           done
           python3 -B palette.py ${bin} ${nvim}

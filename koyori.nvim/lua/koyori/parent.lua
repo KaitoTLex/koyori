@@ -33,7 +33,8 @@ local function prompt(t,e)
   vim.bo[buf].bufhidden='wipe'
   vim.bo[buf].modeline=false
   vim.b[buf].koyori_prompt=true
-  api.nvim_buf_set_name(buf,'koyori-prompt://'..t.session)
+  -- An instructions text names itself; the prompt is the session's.
+  api.nvim_buf_set_name(buf,type(e.name)=='string' and 'koyori-instructions://'..e.name or 'koyori-prompt://'..t.session)
   api.nvim_buf_set_lines(buf,0,-1,false,vim.split(e.text,'\n',{plain=true}))
   vim.bo[buf].modified=false
   local win=api.nvim_open_win(buf,true,dimensions())

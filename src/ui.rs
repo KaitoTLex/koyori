@@ -3,7 +3,7 @@ use super::*;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear},
 };
@@ -27,7 +27,7 @@ pub fn rows(text: &str, width: u16) -> Vec<String> {
     out
 }
 // Use the same wrap pass for glyphs, byte selections and the terminal cursor.
-fn layout(v: &vim::Vim, width: u16, selected: Style) -> (Vec<Line<'static>>, usize, u16) {
+pub fn layout(v: &vim::Vim, width: u16, selected: Style) -> (Vec<Line<'static>>, usize, u16) {
     let mut lines = vec![Line::default()];
     let mut cursor = (0, 0);
     let mut logical = 0;
@@ -191,7 +191,9 @@ pub fn count(n: u64) -> String {
         _ => format!("{:.1}M", n as f64 / 1e6),
     }
 }
-/// A bordered, cleared box centered horizontally in `area`.
+/// A bordered, cleared box on the raised surface, centered horizontally in
+/// `area`; its content (returned) two cells in from the border, as opencode
+/// insets a dialog's.
 pub fn dialog(
     f: &mut Frame,
     area: Rect,
@@ -217,7 +219,38 @@ pub fn dialog(
             .style(fill),
         rect,
     );
-    Rect::new(rect.x + 2, rect.y + 1, rect.width - 4, rect.height - 2)
+    Rect::new(rect.x + 3, rect.y + 1, rect.width - 6, rect.height - 2)
+}
+/// opencode's prompt box in `area`: a panel a step below the raised surface,
+/// its bar `┃` in `bar` on the canvas, and under it an edge of upper half
+/// blocks in the panel's color, so the panel ends half a cell down, its bar
+/// with `╹`. Without colors only the bar shows, as opencode's transparent one.
+pub fn prompt_box(f: &mut Frame, area: Rect, bar: Color, p: &theme::Palette) {
+    let panel = theme::prompt(p);
+    let body = area.height.saturating_sub(1);
+    let rest = area.width.saturating_sub(1);
+    f.render_widget(
+        Block::default().style(Style::default().fg(p[5]).bg(panel)),
+        Rect::new(area.x + 1, area.y, rest, body),
+    );
+    let canvas = Style::default().bg(p[0]);
+    for y in area.y..area.y + body {
+        f.render_widget(
+            Span::styled("┃", canvas.fg(bar)),
+            Rect::new(area.x, y, 1, 1),
+        );
+    }
+    if panel != Color::Reset && area.height > 0 {
+        let y = area.y + body;
+        f.render_widget(
+            Span::styled("╹", canvas.fg(bar)),
+            Rect::new(area.x, y, 1, 1),
+        );
+        f.render_widget(
+            Span::styled("▀".repeat(usize::from(rest)), canvas.fg(panel)),
+            Rect::new(area.x + 1, y, rest, 1),
+        );
+    }
 }
 #[cfg(test)]
 pub fn draw(
@@ -256,6 +289,15 @@ pub fn draw_in(
                 false,
                 &colors,
             );
+        }
+        return;
+    }
+    // The overseers board takes the window, a menu opened from it over it.
+    if a.board_shown() {
+        let vimish = a.vim_profile();
+        overseers::draw(f, area, &mut a.overseers, &colors, vimish, &a.notice);
+        if !a.panes {
+            modal(f, a, c, area);
         }
         return;
     }
@@ -346,8 +388,17 @@ pub fn draw_in(
         let Some(r) = a.front() else { return };
         let allow = r.allow;
         let text = r.detail.clone();
-        let room = (h - 7) as usize;
-        let pages = text.len().div_ceil(room * width as usize);
+        // A card as opencode's permission prompt: the request after its
+        // title and a blank row, the keys at the bottom.
+        let inner = card(
+            f,
+            Rect::new(x, area.y, width, h),
+            colors[theme::PRIMARY],
+            &colors,
+        );
+        let rect = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
+        let room = usize::from(inner.height - 5);
+        let pages = text.len().div_ceil(room * usize::from(inner.width));
         if a.card.size != (w, h) {
             a.card.page = 0;
             a.card.size = (w, h);
@@ -361,16 +412,16 @@ pub fn draw_in(
                 format!("{} request {}/{pages}", a.route.label(), page + 1),
                 accent,
             ),
-            rect(2),
+            rect(0),
         );
         for (i, line) in text
             .as_bytes()
-            .chunks(width as usize)
+            .chunks(usize::from(inner.width))
             .skip(page * room)
             .take(room)
             .enumerate()
         {
-            f.render_widget(std::str::from_utf8(line).unwrap(), rect(4 + i as u16))
+            f.render_widget(std::str::from_utf8(line).unwrap(), rect(2 + i as u16))
         }
         let label = match a.mode {
             Mode::Decision(true) => "y allow once  n back",
@@ -379,10 +430,10 @@ pub fn draw_in(
             _ if a.card.reviewed => "A allow once  X decline",
             _ => "j read on  X decline",
         };
-        f.render_widget(hint(label, &colors, None), rect(h - 2));
+        f.render_widget(hint(label, &colors, None), rect(inner.height - 2));
         f.render_widget(
             hint("j/k pages  r draft a reply  esc back", &colors, None),
-            rect(h - 1),
+            rect(inner.height - 1),
         );
         return;
     }
@@ -402,7 +453,11 @@ pub fn draw_in(
     };
     let live = history.last().is_some_and(|t| t.state == "running");
     let lane = a.lane;
-    let inner = width - 4;
+    // The prompt's text after its bar and padding, as opencode's: two cells
+    // each side, one under 44 columns.
+    let pad = if w < 44 { 1 } else { 2 };
+    let text_x = x + 1 + pad;
+    let inner = width - 1 - 2 * pad;
     let (draft, row, col) = layout(&a.draft, inner, style(5).bg(tone(2)).underlined());
     let count = draft.len().clamp(1, 4).min((h - 10) as usize);
     a.draft.set_rows(count);
@@ -414,7 +469,10 @@ pub fn draw_in(
         row.min(draft.len() - count),
     );
     a.draft_top = first;
-    let box_h = count as u16 + 3;
+    // A padding row, the draft, a gap (on screens of 24 rows or more), the
+    // info row and the half-cell bottom edge.
+    let gap = u16::from(h >= 24);
+    let box_h = count as u16 + 3 + gap;
     let docked = h - 1 - box_h;
     let empty = history.is_empty() && a.mode != Mode::Help && lane != input::Lane::Docs;
     // An empty thread centers Koyori, the name and the prompt, as opencode's home does.
@@ -523,6 +581,7 @@ pub fn draw_in(
             .flatten();
         let tagline = match (a.route, harness::find(a.route.name(), configured)) {
             (Provider::Fake, _) => "Fake harness · offline demo · /model to switch".into(),
+            (Provider::Direct, _) => format!("Direct · {}", direct::glance().1),
             (p, Some(path)) => format!("{} · {}", p.label(), harness::short(&path)),
             (p, None) => format!("{} isn't installed · /connect", p.label()),
         };
@@ -601,15 +660,14 @@ pub fn draw_in(
         );
     }
 
-    // The prompt box, its bar in the lane's color.
-    let surface = style(5).bg(tone(1));
-    f.render_widget(
-        Block::default().style(surface),
+    // The prompt box, as opencode's: a panel a step below the raised surface,
+    // its bar in the lane's color on the canvas, ending in a half-cell edge.
+    prompt_box(
+        f,
         Rect::new(x, area.y + y, width, box_h),
+        colors[lane.color()],
+        &colors,
     );
-    for n in y..y + box_h {
-        f.render_widget(Span::styled("▍", style(lane.color()).bg(tone(1))), rect(n))
-    }
     for (i, line) in draft.into_iter().skip(first).take(count).enumerate() {
         let text = if a.draft.text().is_empty() {
             Line::styled(
@@ -624,16 +682,18 @@ pub fn draw_in(
         } else {
             line
         };
-        f.render_widget(text, Rect::new(x + 2, area.y + y + 1 + i as u16, inner, 1));
+        f.render_widget(text, Rect::new(text_x, area.y + y + 1 + i as u16, inner, 1));
     }
     if a.mode == Mode::Draft {
-        f.set_cursor_position((x + 2 + col, area.y + y + 1 + (row - first) as u16))
+        f.set_cursor_position((text_x + col, area.y + y + 1 + (row - first) as u16))
     }
     let name = match a.route {
+        Provider::Direct => "Direct",
         Provider::Claude => "Claude Code",
         Provider::Agy => "Antigravity",
         Provider::Codex => "Codex",
         Provider::Dsh => "DeepSeek Harness",
+        Provider::OpenCode => "OpenCode",
         Provider::Fake => "Fake",
     };
     let model = match (a.route, &a.gateway) {
@@ -642,18 +702,18 @@ pub fn draw_in(
         _ => a.running_model(),
     };
     let mut info = vec![
-        Span::styled(lane.label(), style(lane.color()).bold().bg(tone(1))),
-        Span::styled(format!("  {name}"), style(5).bg(tone(1))),
-        Span::styled(format!(" · {model}"), hint_style.bg(tone(1))),
+        Span::styled(lane.label(), style(lane.color()).bold()),
+        Span::styled(format!("  {name}"), style(5)),
+        Span::styled(format!(" · {model}"), hint_style),
     ];
     if let Some(e) = &a.effort {
         info.push(Span::styled(
             format!(" · {e}"),
-            style(theme::SECONDARY).bold().bg(tone(1)),
+            style(theme::SECONDARY).bold(),
         ));
     }
     if a.skip && lane != input::Lane::Plan {
-        info.push(Span::styled("  ⚠ no prompts", style(9).bg(tone(1))));
+        info.push(Span::styled("  ⚠ no prompts", style(9)));
     }
     let mut extra = vec![];
     let agent = format!("@{}", a.agent);
@@ -663,6 +723,10 @@ pub fn draw_in(
     }
     if !a.queue.is_empty() {
         extra.push(format!("{} queued", a.queue.len()));
+    }
+    // Prompts from the overseers board or a script, sent after this turn.
+    if !a.waiting.is_empty() {
+        extra.push(format!("{} waiting", a.waiting.len()));
     }
     if a.rules.durable_drafts {
         extra.push(
@@ -681,9 +745,9 @@ pub fn draw_in(
     }
     split(
         f,
-        Rect::new(x + 2, area.y + y + count as u16 + 1, inner, 1),
+        Rect::new(text_x, area.y + y + count as u16 + 1 + gap, inner, 1),
         info,
-        vec![Span::styled(extra, hint_style.bg(tone(1)))],
+        vec![Span::styled(extra, hint_style)],
     );
 
     // Footer: the working animation or notice on the left, the keys that matter on the right.
@@ -795,11 +859,18 @@ pub fn draw_in(
         for (i, (name, about, note)) in list.iter().enumerate().skip(skip).take(n) {
             let on = i == sel;
             let bg = if on { tone(2) } else { tone(1) };
-            let row = Rect::new(x + 2, area.y + top + (i - skip) as u16, inner, 1);
+            let row = Rect::new(text_x, area.y + top + (i - skip) as u16, inner, 1);
             f.render_widget(
                 Block::default().style(Style::default().bg(bg)),
-                Rect::new(x, row.y, width, 1),
+                Rect::new(x + 1, row.y, width - 2, 1),
             );
+            // Split borders, as opencode's autocomplete.
+            for edge in [x, x + width - 1] {
+                f.render_widget(
+                    Span::styled("┃", style(3).bg(tone(1))),
+                    Rect::new(edge, row.y, 1, 1),
+                );
+            }
             split(
                 f,
                 row,
@@ -888,7 +959,7 @@ fn whichkey(
     }
     // The leader menu lists the most used first; small screens cut the rest.
     if a.pending == " " {
-        const ORDER: &str = "nmA@hljkbdpcrxioafgtePXw?q";
+        const ORDER: &str = "nmA@OhljkbdpcrxioafgteIPXw?q";
         next.sort_by_key(|(k, _)| ORDER.find(k.as_str()).unwrap_or(ORDER.len()));
     }
     let cols = if area.width >= 72 { 2 } else { 1 };
@@ -968,6 +1039,12 @@ fn confirm(f: &mut Frame, a: &App, area: Rect, live: bool, p: &theme::Palette) {
                     String::new(),
                     "A local shell will run here with your user's access to files.".into(),
                     "Agents you pick later may also run here.".into(),
+                ],
+                (_, Provider::Direct) => vec![
+                    project,
+                    String::new(),
+                    "koyori's own agent (Direct) will run here. It reads files, and".into(),
+                    "edits files or runs commands when you approve them.".into(),
                 ],
                 (_, p) => vec![
                     project,
@@ -1096,8 +1173,12 @@ pub fn question_card(
     area: Rect,
     p: &theme::Palette,
 ) {
+    let area = self::card(f, area, p[theme::PRIMARY], p);
     let style = |i: usize| Style::default().fg(p[i]);
     let (w, h) = (area.width, area.height);
+    if h < 6 || w < 8 {
+        return;
+    }
     let rect = |y: u16| Rect::new(area.x, area.y + y, w, 1);
     let (typing, confirm) = (card.typing, card.confirm);
     let mut lines: Vec<Line<'static>> = vec![];
@@ -1221,21 +1302,22 @@ pub fn question_card(
     } else {
         notice.to_owned()
     };
-    let room = usize::from(h.saturating_sub(7));
+    // The title, a blank row, the questions, then the status and keys.
+    let room = usize::from(h.saturating_sub(5));
     let start = (focus + 3)
         .saturating_sub(room)
         .min(lines.len().saturating_sub(room));
     split(
         f,
-        rect(2),
+        rect(0),
         vec![Span::styled(title, style(theme::PRIMARY).bold())],
         vec![Span::styled(header, style(theme::SECONDARY).bold())],
     );
     for (i, line) in lines.into_iter().skip(start).take(room).enumerate() {
-        f.render_widget(line, rect(4 + i as u16));
+        f.render_widget(line, rect(2 + i as u16));
     }
     if let Some((line, col)) = caret.filter(|(l, _)| (start..start + room).contains(l)) {
-        f.set_cursor_position((area.x + col as u16, area.y + 4 + (line - start) as u16));
+        f.set_cursor_position((area.x + col as u16, area.y + 2 + (line - start) as u16));
     }
     f.render_widget(
         Line::styled(fit(&status, usize::from(w)), style(4)),
@@ -1243,6 +1325,33 @@ pub fn question_card(
     );
     f.render_widget(hint(keys, p, None), rect(h - 2));
     f.render_widget(hint(nav, p, None), rect(h - 1));
+}
+/// A card as opencode's permission and question prompts: a raised panel
+/// under the status row, its bar in `bar`, padded a row above and below and
+/// two cells each side. Returns where its content goes.
+pub fn card(f: &mut Frame, area: Rect, bar: Color, p: &theme::Palette) -> Rect {
+    let panel = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    f.render_widget(
+        Block::default().style(Style::default().fg(p[5]).bg(p[1])),
+        panel,
+    );
+    for y in panel.y..panel.y + panel.height {
+        f.render_widget(
+            Span::styled("┃", Style::default().fg(bar).bg(p[1])),
+            Rect::new(panel.x, y, 1, 1),
+        );
+    }
+    Rect::new(
+        panel.x + 3,
+        panel.y + 1,
+        panel.width.saturating_sub(5),
+        panel.height.saturating_sub(2),
+    )
 }
 fn draw_menu(f: &mut Frame, m: &menu::Menu, area: Rect, p: &theme::Palette) {
     let style = |i: usize| Style::default().fg(p[i]).bg(p[1]);
@@ -1489,6 +1598,7 @@ fn help(
         ("@agent task", "dispatch a subagent"),
         ("space h/j/k/l", "move between panes"),
         ("space A", "agents and boot order"),
+        ("space O", "every project's orchestrator"),
     ] {
         agents.push(Line::from(vec![key(k), text(t)]));
     }

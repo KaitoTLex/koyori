@@ -1,5 +1,6 @@
-//! Claude stream-json, and ACP for Antigravity (see acp.rs). One process per
-//! user prompt, never a shell.
+//! Claude stream-json, Codex's app-server (codex.rs), and ACP for OpenCode,
+//! DeepSeek Harness and Antigravity (acp.rs). One process per user prompt,
+//! never a shell.
 mod acp;
 mod codex;
 use super::*;
@@ -68,7 +69,23 @@ pub struct Launch {
     pub effort: Option<String>,
     /// The thread's koyori session, the agent's KOYORI_SESSION.
     pub session: String,
+    /// Context from the thread this one continues (a switch to a harness
+    /// that can't resume its session), sent ahead of the first prompt.
+    pub handoff: Option<String>,
+    /// What the thread's turns have cost so far, in USD.
+    pub spent: f64,
+    /// The user's standing instructions (instructions.rs): the whole block,
+    /// from its INSTRUCTIONS_START line to its INSTRUCTIONS_END line and a
+    /// blank line, sent ahead of everything else in every prompt.
+    pub instructions: Option<String>,
 }
+/// The first and last line of the instructions block (`Launch::instructions`)
+/// a prompt starts with when the user set any: the first line begins with
+/// this marker, the block ends with a line that is exactly the end marker,
+/// then one blank line. A harness that takes them as its system prompt uses
+/// `Launch::instructions` and `Launch::body` instead of `Launch::prompt`.
+pub const INSTRUCTIONS_START: &str = "[koyori instructions]";
+pub const INSTRUCTIONS_END: &str = "[end of instructions]";
 /// Effort levels, lowest first, as Claude Code's `--effort` takes them. Codex
 /// and Antigravity get the nearest level the model offers.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -121,14 +138,41 @@ pub(crate) fn nearest(want: &str, offered: &[(String, String)]) -> Option<String
     let n = offered.len();
     (n > 0).then(|| offered[(i * (n - 1) + 2) / 4].0.clone())
 }
+/// A route line, `HARNESS · MODEL · MODE[ · LEVEL effort]`: each turn's
+/// first line, and for ACP agents a second one naming the model that ran.
+pub fn route_line(line: &str) -> bool {
+    let Some((harness, rest)) = line.split_once(" · ") else {
+        return false;
+    };
+    let rest = rest
+        .strip_suffix(" effort")
+        .and_then(|r| r.rsplit_once(" · "))
+        .filter(|(_, e)| EFFORTS.contains(e))
+        .map_or(rest, |(head, _)| head);
+    Provider::named(harness).is_some_and(|p| p != Provider::Fake)
+        && rest
+            .rsplit_once(" · ")
+            .is_some_and(|(_, mode)| matches!(mode, "manual" | "skip permissions" | "plan"))
+}
 /// Sent ahead of a Plan-lane prompt, never stored as the user's words.
 pub const PLAN_NOTE: &str = "[koyori plan mode] Investigate as needed, then reply with a concise numbered plan. Do not edit files or run commands that change anything: such requests are declined automatically.\n\n";
 impl Launch {
-    /// The prompt as sent to the agent.
+    /// The prompt as sent to the agent: the user's instructions, then
+    /// everything else (`body`).
     pub fn prompt(&self, text: &str) -> String {
+        let mut out = self.instructions.clone().unwrap_or_default();
+        out.push_str(&self.body(text));
+        out
+    }
+    /// The prompt without the instructions block: a subagent's brief, a
+    /// switch's carried context, the Plan note, then `text`.
+    pub fn body(&self, text: &str) -> String {
         let mut out = String::new();
         if let Some(n) = self.subagent {
             out.push_str(&format!("[koyori subagent of thread #{n}] Work on the task below by yourself, then finish with a short report: what you did, what you found, and anything left open.\n\n"));
+        }
+        if let Some(h) = &self.handoff {
+            out.push_str(h);
         }
         if self.plan {
             out.push_str(PLAN_NOTE);
@@ -1007,5 +1051,42 @@ mod tests {
         launch.effort = Some("high".into());
         launch.plan = true;
         assert_eq!(launch.mode(), "plan · high effort");
+    }
+    #[test]
+    fn route_lines() {
+        assert!(route_line("opencode · default · manual"));
+        assert!(route_line(
+            "opencode · bifrost/anthropic/claude-sonnet-5-5 · plan · max effort"
+        ));
+        assert!(route_line("claude · lab / x-ai/grok · skip permissions"));
+        assert!(route_line("direct · claude/default · manual"));
+        assert!(!route_line("fake · default · manual"));
+        assert!(!route_line("gemini · default · manual"));
+        assert!(!route_line("opencode · default · fast"));
+        assert!(!route_line("Approval ask1 · edit · :review"));
+    }
+    #[test]
+    fn handoff_goes_ahead_of_the_prompt() {
+        let mut launch = Launch {
+            handoff: Some("[koyori handoff] …\n[end of handoff]\n\n".into()),
+            plan: true,
+            subagent: Some(1),
+            ..Default::default()
+        };
+        let sent = launch.prompt("go on");
+        let at = |s: &str| sent.find(s).unwrap();
+        assert!(at("[koyori subagent") < at("[koyori handoff]"));
+        assert!(at("[end of handoff]") < at(PLAN_NOTE) && sent.ends_with("go on"));
+        // The user's instructions go ahead of everything else.
+        let block = format!(
+            "{INSTRUCTIONS_START} …\n\n## For every orchestrator\nbe brief\n{INSTRUCTIONS_END}\n\n"
+        );
+        launch.instructions = Some(block.clone());
+        let sent = launch.prompt("go on");
+        assert_eq!(sent, format!("{block}{}", launch.body("go on")));
+        assert!(
+            sent.starts_with(INSTRUCTIONS_START)
+                && launch.body("go on").starts_with("[koyori subagent")
+        );
     }
 }

@@ -1,9 +1,12 @@
-//! Gateway metadata only. No harness, terminal or inference transport.
+//! Gateway metadata, launch settings and Direct's endpoints. No harness,
+//! terminal or inference transport.
 mod cache;
+mod direct;
 mod probe;
 mod secret;
 mod settings;
 use anyhow::{Result, ensure};
+pub use direct::{Endpoint, Wire};
 pub use secret::{Secret, Source, save_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

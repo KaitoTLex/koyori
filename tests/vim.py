@@ -96,3 +96,21 @@ with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
     finally:
         p.kill()
         p.wait()
+    # $NVIM reaches everything started from a Neovim terminal: a tmux or zellij
+    # server and its panes, an agent's shell. Naming an editor that is not an
+    # ancestor (a stranger process), koyori keeps its own keys (Ctrl-A moves to
+    # the start); naming one that is (this test), Vim's (Ctrl-A does nothing).
+    stranger = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    try:
+        for editor, inside in ((stranger.pid, False), (os.getpid(), True)):
+            p, wait = run(home, dict(NVIM=f'/run/user/{os.getuid()}/nvim.{editor}.0'))
+            try:
+                wait(mode='Insert')
+                wait(b'abc\x01', caret=3 if inside else 0, draft_bytes=3)
+            finally:
+                p.kill()
+                p.wait()
+        print('PASS $NVIM counts only when the editor it names is an ancestor')
+    finally:
+        stranger.kill()
+        stranger.wait()

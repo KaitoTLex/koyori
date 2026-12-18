@@ -194,6 +194,76 @@ fn reasoning_tools_and_text_apart() {
     assert!(rows[text as usize - 1].is_empty(), "{rows:?}");
 }
 #[test]
+fn message_boxes() {
+    // The prompt is a box as opencode's user message; answered questions a
+    // block as its BlockTool.
+    let mut t = turn("Asked.\n\nAnswered q1 · Color: Pink · Key: (hidden)\n\nDone.");
+    t.prompt = "- a prompt long enough to wrap inside its panel at forty-five columns".into();
+    t.state = "completed".into();
+    let mut term = Terminal::new(TestBackend::new(45, 30)).unwrap();
+    for mono in [false, true] {
+        let mut app = App::default();
+        let rows = paint(&mut term, &mut app, std::slice::from_ref(&t), mono);
+        println!("{}", rows.join("\n"));
+        let b = term.backend().buffer();
+        let color = |i: u8| {
+            if mono {
+                Color::Reset
+            } else {
+                Color::Indexed(i)
+            }
+        };
+        let find = |s: &str| rows.iter().position(|r| r.contains(s)).unwrap();
+        // The conversation's column is 2..43; the message's bar is in the
+        // Build lane's color on the raised surface, padded a row above and
+        // below, its text two cells in and wrapped two cells short.
+        let (top, end) = (1u16, find("Asked.") as u16 - 2);
+        for y in top..=end {
+            let bar = &b[(2, y)];
+            assert_eq!((bar.symbol(), bar.fg, bar.bg), ("┃", color(11), color(1)));
+            for x in [3, 4, 41, 42] {
+                assert_eq!(b[(x, y)].bg, color(1), "{x},{y}");
+                assert!(x < 41 || b[(x, y)].symbol() == " ", "{x},{y}");
+            }
+        }
+        assert!(rows[top as usize].trim() == "┃" && rows[end as usize].trim() == "┃");
+        assert!(rows[2].starts_with("  ┃  - a prompt"), "{rows:?}");
+        // The bullet's hanging indent survives the bar.
+        assert!(rows[3].starts_with("  ┃    "), "{rows:?}");
+        assert!(rows[end as usize + 1].is_empty());
+        // The block: a notch in the canvas's color (a cell of it here, a
+        // plain bar without colors), a muted title, each question's name
+        // above its answer, a blank row between.
+        let title = find("# Questions");
+        let notch = if mono { "┃" } else { " " };
+        for y in title - 1..=title + 7 {
+            let c = &b[(2, y as u16)];
+            assert_eq!((c.symbol(), c.bg), (notch, color(0)), "{y}");
+            assert_eq!(b[(3, y as u16)].bg, color(1));
+            assert_eq!(b[(42, y as u16)].bg, color(1));
+        }
+        let at = |y: usize| rows[y].trim_start_matches([' ', '┃']).to_owned();
+        assert_eq!(
+            (title - 1..title + 8).map(at).collect::<Vec<_>>(),
+            [
+                "",
+                "# Questions",
+                "",
+                "Color",
+                "Pink",
+                "",
+                "Key",
+                "(hidden)",
+                ""
+            ]
+        );
+        assert_eq!(b[(5, title as u16)].fg, color(4));
+        assert_eq!(b[(5, title as u16 + 2)].fg, color(4));
+        assert_eq!(b[(5, title as u16 + 3)].fg, color(5));
+        assert!(rows[title + 8].is_empty() && rows[title + 9].contains("Done."));
+    }
+}
+#[test]
 fn thinking_spins_then_says_how_long() {
     let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
     let mut app = App::default();

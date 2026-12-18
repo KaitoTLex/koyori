@@ -8,9 +8,11 @@ mod checks;
 mod child;
 mod config;
 mod control;
+mod direct;
 mod docs;
 mod fixture;
 mod input;
+mod instructions;
 mod loader;
 mod mcp;
 mod provider;
@@ -48,20 +50,23 @@ fn lookup(name:&str)->Result<Action>{match name{"q"|"q!"|"qa"|"qa!"|"quit!"=>Ok(
 actions!(Hello=>"hello",Actions=>"actions",Status=>"status",Compose=>"compose",Append=>"append",OpenLine=>"open-line",Newline=>"newline",Send=>"send",Command=>"command",Help=>"help",Interrupt=>"interrupt",Quit=>"quit",Top=>"top",Bottom=>"bottom",Up=>"up",Down=>"down",Edit=>"edit-normal",Redo=>"edit-redo",PickHarness=>"harness",ReviewRequest=>"review",Projects=>"projects",Diff=>"diff",Worktree=>"worktree",Recover=>"recover",Files=>"files",Terminal=>"terminal",Todos=>"todos",Activity=>"activity",Inbox=>"inbox",Dequeue=>"dequeue",ToggleDocs=>"toggle-docs",
 Handoff=>"handoff",NewTab=>"new-thread",NextTab=>"next-tab",PrevTab=>"previous-tab",LeftPane=>"focus-left",RightPane=>"focus-right",Above=>"focus-up",Below=>"focus-down",Vertical=>"vsplit",Horizontal=>"split",CloseView=>"close-view",Equal=>"equalize",
 Commands=>"commands",Connect=>"connect",EditPrompt=>"edit-prompt",PageDown=>"page-down",PageUp=>"page-up",Trust=>"trust",
-Agents=>"agents",Dispatch=>"dispatch",Permissions=>"permissions",ClearInbox=>"clear",Project=>"project",PaneLeft=>"pane-left",PaneRight=>"pane-right",PaneUp=>"pane-up",PaneDown=>"pane-down",Sidebar=>"sidebar",NextLane=>"next-lane",PrevLane=>"previous-lane",BuildLane=>"build",PlanLane=>"plan",Nuke=>"nuke",Effort=>"effort",Sessions=>"sessions");
+Agents=>"agents",Dispatch=>"dispatch",Permissions=>"permissions",ClearInbox=>"clear",Project=>"project",PaneLeft=>"pane-left",PaneRight=>"pane-right",PaneUp=>"pane-up",PaneDown=>"pane-down",Sidebar=>"sidebar",NextLane=>"next-lane",PrevLane=>"previous-lane",BuildLane=>"build",PlanLane=>"plan",Nuke=>"nuke",Effort=>"effort",Sessions=>"sessions",
+Overseers=>"overseers",Instructions=>"instructions");
 mod files;
 mod gates;
 mod harness;
 mod host;
 mod menu;
 mod organize;
+mod overseers;
 mod pane;
+mod probe;
 mod service;
 mod view;
 #[derive(Parser)]
 #[command(
     version,
-    about = "koyori · drives the agent CLIs you already have (Claude Code, Codex, Antigravity and DeepSeek Harness, found automatically)"
+    about = "koyori · its own agent (Direct) on the models you already have, and the agent CLIs you already have (OpenCode, DeepSeek Harness, Claude Code, Codex and Antigravity, found automatically)"
 )]
 struct Cli {
     /// Open this project directory (one per instance)
@@ -142,7 +147,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
-    /// Find or install harness CLIs (claude, agy, codex, dsh, opencode)
+    /// Find or install harness CLIs (opencode, dsh, claude, codex, agy)
     Harness {
         #[command(subcommand)]
         cmd: Option<HarnessCmd>,
@@ -163,6 +168,8 @@ enum Cmd {
     },
     Hello,
     Ls,
+    /// Every project's orchestrator in the open sessions: state, harness, model and subagents (JSON)
+    Overseers,
     Tail {
         #[arg(long)]
         after: Option<String>,
@@ -201,7 +208,7 @@ static KITTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// Terminals known to speak it (others ignore the request, but stay out of
 /// Neovim and multiplexers, which own the outer keyboard).
 fn kitty_keys() -> bool {
-    env::var_os("NVIM").is_none()
+    !theme::in_neovim()
         && theme::wrappers().is_empty()
         && (env::var_os("KITTY_WINDOW_ID").is_some()
             || env::var("TERM").is_ok_and(|t| {
@@ -274,6 +281,10 @@ fn outside<T>(
 fn main() -> Result<()> {
     if env::args_os().skip(1).eq(["mcp"]) {
         return mcp::serve();
+    }
+    // Direct's agent, which a turn worker starts; ACP on stdio.
+    if env::args_os().skip(1).eq(["agent"]) {
+        return direct::serve();
     }
     if env::args_os()
         .skip(1)
@@ -399,7 +410,11 @@ async fn run(
             || match cli.harness.unwrap_or_default() {
                 Provider::Fake => true,
                 Provider::Claude => cli.trust_workspace,
-                Provider::Agy | Provider::Codex | Provider::Dsh => false,
+                Provider::Agy
+                | Provider::Codex
+                | Provider::Dsh
+                | Provider::OpenCode
+                | Provider::Direct => false,
             },
         "editor sessions run Fake, or Claude with --trust-workspace"
     );
@@ -442,7 +457,7 @@ async fn run(
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR required")?);
     control::private(&runtime, false)?;
     let base = runtime.join("koyori");
-    if matches!(cli.cmd, Some(Cmd::Ls)) && !base.try_exists()? {
+    if matches!(cli.cmd, Some(Cmd::Ls | Cmd::Overseers)) && !base.try_exists()? {
         println!("[]");
         return Ok(());
     }
@@ -483,6 +498,7 @@ async fn run(
                 unreachable!()
             }
             Cmd::Ls => return control::list(&base).await,
+            Cmd::Overseers => return control::overseers(&base).await,
             Cmd::Tail { thread, after } => {
                 let mut args = serde_json::json!({});
                 if let Some(t) = thread {
@@ -566,6 +582,10 @@ async fn run(
         }
         return Ok(());
     }
+    // Its terminal's colors, asked before anything else reads the terminal,
+    // and before the control socket is there to wait on the loop.
+    let mut profile = theme::Profile::from_env();
+    let typed = probe::fill(&mut profile);
     control::arm(&path)?;
     // A float's plugin knows its window by the handle it launched it with.
     let instance = window.clone().unwrap_or_else(engine::id);
@@ -583,13 +603,8 @@ async fn run(
     enter_tui()?;
     let screen = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))?;
     let size = terminal::size()?;
-    let window = host::Window::new(
-        host::Io::Local(Box::new(screen)),
-        theme::Profile::from_env(),
-        size,
-        launch,
-    )
-    .with_bridge(window, token);
+    let window = host::Window::new(host::Io::Local(Box::new(screen)), profile, size, launch)
+        .with_bridge(window, token);
     host.add(window, s);
-    host.run_local().await
+    host.run_local(typed).await
 }

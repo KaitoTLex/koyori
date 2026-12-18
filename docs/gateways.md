@@ -38,7 +38,7 @@ Only keyed Messages, Bifrost and OpenRouter declarations without required deadli
 
 ## /connect
 
-`/connect` (Ctrl-X c, or Connect… in `/model`) lists the harness CLIs ([installs](harnesses.md#discovery-and-installs-current)) and API providers used through Claude Code. Choosing a provider opens a form, one required field per step: Enter goes on, Shift-Tab or ↑ goes back, Ctrl-U clears the field and Esc cancels. Secrets show as dots.
+`/connect` (Ctrl-X c, or Connect… in `/model`) lists the harness CLIs ([installs](harnesses.md#discovery-and-installs-current)) and API providers, which [Direct](harnesses.md#direct-koyoris-own-agent) reaches over HTTP and Claude Code as gateway routes. Choosing a provider opens a form, one required field per step: Enter goes on, Shift-Tab or ↑ goes back, Ctrl-U clears the field and Esc cancels. Secrets show as dots.
 
 | Provider | Route name, kind | Base | Fields |
 |---|---|---|---|
@@ -67,7 +67,7 @@ On the last Enter koyori validates the new route as a config layer (an error kee
    [gateways.deepseek.models.deepseek-chat]
    ```
 
-3. If Claude Code is installed, switches the current thread to the new route, or continues in a new thread when its Claude session is pinned to another one. The menu marks a provider `connected` when a route of its name exists in any layer.
+3. On a Direct thread, switches it to the new route's model (`ROUTE/MODEL`, from the next turn). Otherwise, if Claude Code is installed, switches the current thread to the new route, or continues in a new thread when its Claude session is pinned to another one. The menu marks a provider `connected` when a route of its name exists in any layer.
 
 Load order is `config.toml`, sorted `conf.d/*.toml`, `connections.toml`, `agents.toml` (written by the Agents screen), `override.toml`, then `$KOYORI_CONFIG`. A later definition replaces the whole route, so a same-named route in `override.toml` or `KOYORI_CONFIG` wins over `/connect`, which wins over `config.toml` and `conf.d`. Each save declares the one model typed in the form and replaces the route, models added in the catalog included; connect again to rotate the key. Declare more models in the [catalog](#model-catalogs), or restate the whole route in a higher layer.
 
@@ -84,6 +84,10 @@ Saving fetches and probes nothing: no catalog, health or login check, and the mo
 - Typing an ID that is not listed adds **Use ID**, which declares it and switches.
 
 Only routes in `connections.toml` change this way; for a route defined elsewhere koyori names the `[gateways.NAME]` table to edit by hand. The file is rewritten through a temporary file and rename, validated first, keeping its leading comment lines. The catalog GET sends the route's key to its `list_path`, like `koyori models`. Model IDs that Antigravity reports for its sessions are remembered separately, per harness, in `$XDG_CACHE_HOME/koyori/models-agy.json`, for the `/model` list; they are not gateway models.
+
+## Direct over HTTP
+
+Added 2026-12-16. [Direct](harnesses.md#direct-koyoris-own-agent), koyori's own agent, sends completions to routes itself, as `ROUTE/MODEL`: `openrouter` routes to OpenAI chat completions at `https://openrouter.ai/api/v1/chat/completions`, `bifrost` routes to Anthropic Messages at `BASE/anthropic/v1/messages`, `messages` routes to `BASE/v1/messages` and `chat` routes to `BASE/chat/completions`; `responses` routes are not supported. Gateways get the key as `Authorization: Bearer`, as Claude Code sends it; Anthropic's own API (`https://api.anthropic.com`) gets `x-api-key`. A declared model's `context` bounds how much of the conversation is sent and its `output` the reply's `max_tokens` over Anthropic Messages; `timeout_ms` and `idle_ms` bound the request. Requests go through the same pinned curl as metadata, with the key and the body on its stdin, streamed. Provider keys in koyori's environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `MOONSHOT_API_KEY`) work as routes named after the provider, unless a route of that name exists; `/model` lists their catalogs too, which sends the key to the provider's model list.
 
 ## Compatibility: candidate settings except for the Claude path above
 

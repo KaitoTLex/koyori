@@ -25,6 +25,8 @@ pub enum Mode {
     Board,
     Terminal,
     Agents,
+    /// The overseers board: every project's orchestrator (overseers.rs).
+    Overseers,
 }
 /// What the prompt does: build (green), plan without edits (pink), or read
 /// the docs of what is being built (purple). Tab cycles.
@@ -90,6 +92,18 @@ pub struct Meta {
     pub job: Job,
     pub tried: Vec<String>,
     pub effort: Option<String>,
+    /// The context this thread was opened with by a switch (see App::handoff).
+    pub handoff: Option<Handoff>,
+}
+/// A conversation carried into a new thread by a switch to a harness that
+/// can't resume the old thread's CLI session.
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Handoff {
+    /// Where it comes from, for the note in the turn: "thread #1 (3 turns on Claude Code)".
+    pub from: String,
+    /// The context sent ahead of the prompt.
+    pub text: String,
 }
 /// The CLI session key a thread is pinned to for this harness, route and model.
 pub fn session_key(
@@ -107,9 +121,33 @@ pub fn session_key(
             }
             wire::identity(&o, g).ok().map(|k| k.1)
         }
-        Provider::Agy | Provider::Dsh => wire::acp_identity(p).ok().map(|k| k.1),
+        Provider::Agy | Provider::Dsh | Provider::OpenCode | Provider::Direct => {
+            wire::acp_identity(p).ok().map(|k| k.1)
+        }
         Provider::Codex => wire::codex_identity().ok().map(|k| k.1),
     }
+}
+/// Why a harness that isn't ready can't run, and what to do.
+pub fn unready(p: Provider) -> String {
+    if p == Provider::Direct {
+        "Direct has no backend · log in to Claude Code or OpenCode, or /connect an API key; /model picks another harness".into()
+    } else {
+        format!(
+            "{} isn't installed · /connect installs it, /model picks another",
+            p.label()
+        )
+    }
+}
+/// Whether thread `db` already has a CLI session that can't serve this
+/// harness, route and model: a switch to them continues in a new thread.
+pub fn needs_thread(
+    p: Provider,
+    g: Option<&provider::Gateway>,
+    model: Option<&String>,
+    cfg: &config::Config,
+    db: &Store,
+) -> bool {
+    session_key(p, g, model, cfg).is_some_and(|key| db.native(&key).is_err())
 }
 /// What a Confirm overlay asks.
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -132,6 +170,8 @@ pub enum Ask {
 pub enum Suspend {
     Editor,
     Install(usize),
+    /// An instructions text in `$EDITOR`.
+    Instructions(Box<instructions::Edit>),
 }
 /// A `Suspend` ready to run in a terminal: this process's own, or a
 /// service window's, whose client runs it (see service.rs).
@@ -142,6 +182,12 @@ pub enum Outside {
     Editor(PathBuf),
     /// The official installer of harness::KNOWN[i].
     Install(usize),
+    /// `$VISUAL` or `$EDITOR` on a copy of an instructions text, saved
+    /// over it afterwards (instructions::Edit).
+    Instructions {
+        file: PathBuf,
+        edit: Box<instructions::Edit>,
+    },
 }
 impl Outside {
     /// Run it with the terminal handed over, in `cwd`. Ok holds the notice.
@@ -161,7 +207,7 @@ impl Outside {
                 let _ = std::io::stdin().read_line(&mut line);
                 result
             }
-            Outside::Editor(path) => {
+            Outside::Editor(path) | Outside::Instructions { file: path, .. } => {
                 let editor = env::var("VISUAL")
                     .or_else(|_| env::var("EDITOR"))
                     .unwrap_or_else(|_| "vi".into());
@@ -176,9 +222,13 @@ impl Outside {
                     .arg(path)
                     .status()
                     .with_context(|| format!("could not start {program}"))?;
+                let what = match self {
+                    Outside::Editor(_) => "prompt",
+                    _ => "instructions",
+                };
                 ensure!(
                     status.success(),
-                    "{program} exited with {status}; prompt unchanged"
+                    "{program} exited with {status}; {what} unchanged"
                 );
                 Ok(String::new())
             }
@@ -210,6 +260,10 @@ pub struct App {
     pub hunks: Vec<usize>,
     pub checkpoint: String,
     pub queue: std::collections::VecDeque<String>,
+    /// Prompts from the overseers board or `action prompt` that came while
+    /// a turn ran: unlike `queue` they go out by themselves, one after each
+    /// completed turn (see `drain`).
+    pub waiting: std::collections::VecDeque<String>,
     pub card: review::Card,
     pub route: Provider,
     pub gateway: Option<provider::Gateway>,
@@ -265,6 +319,9 @@ pub struct App {
     pub carry: Option<(Provider, Option<provider::Gateway>, Option<String>)>,
     /// Roster agent for that thread.
     pub carry_agent: Option<roster::Agent>,
+    /// The recent turns of the thread a switch opened this one from, sent
+    /// ahead of the prompt until this thread has a CLI session of its own.
+    pub handoff: Option<Handoff>,
     pub agents: agents::Screen,
     /// Catalog being fetched for the "All models" menu.
     pub fetch: Option<catalog::Fetch>,
@@ -325,6 +382,8 @@ pub struct App {
     /// Side panes are on screen, and the right one (the deck sets these while drawing).
     pub panes: bool,
     pub docs_beside: bool,
+    /// This window's overseers board (the host fills its rows).
+    pub overseers: overseers::Board,
 }
 impl App {
     pub fn recover_work(&mut self, db: &Store) -> Result<()> {
@@ -356,12 +415,32 @@ impl App {
         Ok(())
     }
     pub fn start(&mut self, db: &mut Store, text: &str, cfg: &config::Config) -> Result<()> {
+        self.begin_turn(db, text, cfg, None).map(drop)
+    }
+    /// Start a turn with `text`. With a control request's receipt (session,
+    /// request ID, canonical request) the receipt is kept in the same
+    /// transaction as the turn's start, and returned.
+    pub fn begin_turn(
+        &mut self,
+        db: &mut Store,
+        text: &str,
+        cfg: &config::Config,
+        receipt: Option<(&str, &str, &str)>,
+    ) -> Result<Option<serde_json::Value>> {
         self.refresh_skip(cfg);
-        db.send(text)?;
+        let kept = match receipt {
+            Some((session, request, canonical)) => {
+                Some(db.send_receipted(text, session, request, canonical)?)
+            }
+            None => {
+                db.send(text)?;
+                None
+            }
+        };
         self.started = Some(Instant::now());
-        let launch = self.launch(db, cfg);
+        let (launch, note) = self.launch(db, cfg);
         let run = match self.route {
-            Provider::Fake => return Ok(()),
+            Provider::Fake => return Ok(kept),
             Provider::Claude => wire::Run::start(
                 self.options.as_ref().context("trust required")?,
                 self.gateway.as_ref(),
@@ -369,7 +448,7 @@ impl App {
                 self.rules.clone(),
                 &launch,
             ),
-            Provider::Agy | Provider::Dsh => {
+            Provider::Agy | Provider::Dsh | Provider::OpenCode | Provider::Direct => {
                 self.options.as_ref().context("trust required")?;
                 wire::Run::start_acp(db, self.rules.clone(), &launch, self.route)
             }
@@ -379,14 +458,38 @@ impl App {
             }
         };
         match run {
-            Ok(run) => self.run = Some(run),
+            Ok(run) => {
+                self.run = Some(run);
+                // Said in the turn itself: the agent got more than the prompt.
+                if let Some(note) = note {
+                    db.record("item.delta", &note)?;
+                }
+                if let Some(h) = self.handoff.as_ref().filter(|_| launch.handoff.is_some()) {
+                    db.record(
+                        "item.delta",
+                        &format!("(context from {} went ahead of this prompt)\n", h.from),
+                    )?;
+                }
+            }
             Err(e) => self.fail(db, e)?,
         }
-        Ok(())
+        Ok(kept)
     }
-    /// How this thread's next turn starts its agent.
-    fn launch(&self, db: &Store, cfg: &config::Config) -> wire::Launch {
-        wire::Launch {
+    /// How this thread's next turn starts its agent, and the note its turn
+    /// shows when the user's instructions go ahead of the prompt.
+    fn launch(&self, db: &Store, cfg: &config::Config) -> (wire::Launch, Option<String>) {
+        // The context a switch carried goes along until the thread has a
+        // CLI session of its own, which then holds it.
+        let fresh = || {
+            session_key(self.route, self.gateway.as_ref(), self.model.as_ref(), cfg)
+                .is_some_and(|key| matches!(db.native(&key), Ok(None)))
+        };
+        // Read at every prompt, so a change applies from the next one.
+        let block = instructions::dir(cfg).ok().and_then(|d| {
+            instructions::block(&d, instructions::Role::of(self.depth), &self.project)
+        });
+        let note = block.as_ref().map(|b| b.note.clone());
+        let launch = wire::Launch {
             model: self.model.clone().filter(|_| self.gateway.is_none()),
             skip: self.skip,
             mcp: control::delegate(cfg, &self.session, &db.thread, self.depth),
@@ -395,7 +498,15 @@ impl App {
             subagent: self.parent.filter(|_| db.history().len() <= 1),
             effort: self.effort.clone(),
             session: self.session.clone(),
-        }
+            handoff: self
+                .handoff
+                .as_ref()
+                .filter(|_| fresh())
+                .map(|h| h.text.clone()),
+            spent: self.totals.cost.unwrap_or(0.0),
+            instructions: block.map(|b| b.text),
+        };
+        (launch, note)
     }
     pub fn meta(&self) -> Meta {
         Meta {
@@ -410,6 +521,7 @@ impl App {
             job: self.job,
             tried: self.tried.clone(),
             effort: self.effort.clone(),
+            handoff: self.handoff.clone(),
         }
     }
     pub fn save_meta(&self, db: &mut Store) -> Result<()> {
@@ -434,6 +546,7 @@ impl App {
         self.job = m.job;
         self.tried = m.tried;
         self.effort = m.effort.filter(|e| wire::EFFORTS.contains(&e.as_str()));
+        self.handoff = m.handoff.filter(|h| !h.text.is_empty());
     }
     /// Load telemetry totals and saved settings for a reopened thread.
     pub fn load(&mut self, db: &Store, cfg: &config::Config) -> Result<()> {
@@ -499,6 +612,9 @@ impl App {
         match (&self.gateway, &self.model) {
             (Some(g), _) => g.model.clone(),
             (None, Some(m)) => m.clone(),
+            (None, None) if self.route == Provider::Direct => {
+                direct::glance().0.unwrap_or_else(|| "default model".into())
+            }
             (None, None) => self
                 .options
                 .as_ref()
@@ -507,26 +623,21 @@ impl App {
                 .unwrap_or_else(|| "default model".into()),
         }
     }
-    /// The model actually reported by the harness, when known.
+    /// The model the running turn reported; when idle, the one picked for
+    /// the next turn, else the default as the last turn reported it.
     pub fn running_model(&self) -> String {
-        self.run
-            .as_ref()
-            .and_then(|r| r.stats.model.clone())
-            .or_else(|| self.last.model.clone())
+        let reported = self.run.as_ref().and_then(|r| r.stats.model.clone());
+        let default =
+            self.model.is_none() && self.gateway.is_none() && self.route != Provider::Fake;
+        reported
+            .or_else(|| self.last.model.clone().filter(|_| default))
             .unwrap_or_else(|| self.model_label())
     }
     /// Start a queued subagent job.
     pub fn begin(&mut self, db: &mut Store, cfg: &config::Config) -> Result<()> {
         let task = self.task.clone().context("no task")?;
         if self.route != Provider::Fake {
-            let configured = (self.route == Provider::Claude)
-                .then_some(cfg.claude.path.as_deref())
-                .flatten();
-            ensure!(
-                harness::find(self.route.name(), configured).is_some(),
-                "{} isn't installed",
-                self.route.label()
-            );
+            ensure!(self.route.ready(cfg), "{}", unready(self.route));
             ensure!(self.options.is_some(), "Trust this folder first");
         }
         self.start(db, &task, cfg)
@@ -636,6 +747,7 @@ impl App {
         match self.mode {
             Mode::Normal => "Normal",
             Mode::Agents => "Agents",
+            Mode::Overseers => "Overseers",
             Mode::Board => self.board.label(),
             Mode::Files => self.files.label(),
             Mode::Terminal => self.term.label(),
@@ -750,6 +862,10 @@ impl App {
         }
         if self.mode == Mode::Menu {
             self.menu.paste(&s);
+            return;
+        }
+        if self.mode == Mode::Overseers {
+            self.overseers.paste(&s);
             return;
         }
         if !matches!(self.mode, Mode::Normal | Mode::Draft) {
@@ -888,30 +1004,22 @@ impl App {
         db: &mut Store,
     ) -> Result<()> {
         let model = model.filter(|_| g.is_none());
-        if p == self.route && g == self.gateway && model == self.model {
+        let label = match (&g, &model) {
+            (Some(g), _) => format!("Claude Code · {}", g.label()),
+            (None, Some(m)) => format!("{} · {m}", p.label()),
+            (None, None) if p == Provider::Fake => p.label().to_owned(),
+            (None, None) => format!("{} · default model", p.label()),
+        };
+        // A CLI session is pinned to its executable, route and model; another
+        // harness can't take it over, so the conversation moves instead. That
+        // includes the same harness after its executable changed (an update).
+        let moves = needs_thread(p, g.as_ref(), model.as_ref(), cfg, db);
+        if p == self.route && g == self.gateway && model == self.model && !moves {
+            self.notice = format!("Already using {label}");
             return Ok(());
         }
         ensure!(!db.live(), "Wait for the turn to finish, or Ctrl-C");
-        let label = match (&g, &model) {
-            (Some(g), _) => g.label(),
-            (None, Some(m)) => format!("{} · {m}", p.label()),
-            (None, None) => p.label().to_owned(),
-        };
-        // A CLI session is pinned to its executable, route and model.
-        let key = match p {
-            Provider::Fake => None,
-            Provider::Claude => {
-                let mut o = cfg.claude.clone();
-                if model.is_some() {
-                    o.model.clone_from(&model);
-                }
-                wire::identity(&o, g.as_ref()).ok()
-            }
-            Provider::Agy | Provider::Dsh => wire::acp_identity(p).ok(),
-            Provider::Codex => wire::codex_identity().ok(),
-        };
-        let pinned = key.is_some_and(|(_, key)| db.native(&key).is_err());
-        if pinned {
+        if moves {
             self.carry = Some((p, g, model));
             self.window = Some(Action::NewTab);
             self.notice = format!("{label} · continuing in a new thread");
@@ -920,8 +1028,10 @@ impl App {
             self.gateway = g;
             self.model = model;
             self.agent.clear();
+            // What the last turn reported is no longer what runs next.
+            self.last.model = None;
             self.save_meta(db)?;
-            self.notice = format!("Using {label}");
+            self.notice = format!("Using {label} from the next turn");
         }
         Ok(())
     }
@@ -954,18 +1064,59 @@ impl App {
         };
         self.select_route(p, g, model, cfg, db)
     }
-    /// Catalog results arriving for an open "All models" menu.
+    /// Rows of the open model menu that would continue in a new thread say
+    /// so: those this thread's CLI session can't serve.
+    fn mark_switches(&mut self, cfg: &config::Config, db: &Store) {
+        let Ok(Some(pinned)) = db.native_key() else {
+            return;
+        };
+        self.menu.pinned = true;
+        // A harness's key doesn't depend on the model, except Claude Code's.
+        let mut keys: Vec<(Provider, Option<String>)> = vec![];
+        for item in &mut self.menu.items {
+            let Pick::Model(p, route, model) = &item.pick else {
+                continue;
+            };
+            let key = match keys.iter().find(|k| k.0 == *p && *p != Provider::Claude) {
+                Some(k) => k.1.clone(),
+                None => {
+                    let g = match (route, model) {
+                        (Some(r), Some(m)) => provider::Gateway::select(cfg, r, m).ok(),
+                        _ => None,
+                    };
+                    let key = session_key(*p, g.as_ref(), model.as_ref(), cfg);
+                    keys.push((*p, key.clone()));
+                    key
+                }
+            };
+            if key.is_some_and(|k| k != pinned) {
+                if item.hint.is_empty() {
+                    item.hint = "new thread".into();
+                }
+                if *p != Provider::Claude && !self.menu.fresh.contains(p) {
+                    self.menu.fresh.push(*p);
+                }
+            }
+        }
+    }
     /// List every model each gateway offers in the open model menu.
     pub fn fetch_models(&mut self, cfg: &config::Config) {
         self.fetches = cfg
             .gateways
             .iter()
-            .filter(|(_, r)| r.compatibility("claude") != "unsupported")
+            .filter(|(_, r)| r.compatibility("claude") != "unsupported" || r.wire().is_some())
             .map(|(name, _)| catalog::Fetch::start(name))
             .collect();
-        // Codex and Antigravity list their own models; run them only in a trusted folder.
+        // Providers Direct reaches with keys from koyori's environment.
+        for b in direct::backends(cfg) {
+            if matches!(b.source, direct::Source::Env(_)) {
+                self.fetches.push(catalog::Fetch::start(&b.name));
+            }
+        }
+        // OpenCode, Codex and Antigravity list their own models; run them only
+        // in a trusted folder.
         if self.options.is_some() {
-            for p in [Provider::Codex, Provider::Agy] {
+            for p in [Provider::OpenCode, Provider::Codex, Provider::Agy] {
                 if harness::find(p.name(), None).is_some() {
                     self.fetches
                         .push(catalog::Fetch::harness(p, self.project.clone()));
@@ -988,8 +1139,16 @@ impl App {
                 && let Ok((rows, _)) = result
             {
                 match done.harness {
-                    Some(p) => self.menu.add_harness(p, rows),
-                    None => self.menu.add_models(&done.route, rows),
+                    Some(p) => {
+                        if p == Provider::OpenCode {
+                            self.menu.add_direct("opencode", &rows);
+                        }
+                        self.menu.add_harness(p, rows)
+                    }
+                    None => {
+                        self.menu.add_direct(&done.route, &rows);
+                        self.menu.add_models(&done.route, rows)
+                    }
                 }
             }
         }
@@ -1072,6 +1231,9 @@ impl App {
                         (current.0, gateway.as_ref(), current.1.as_deref()),
                         target,
                     );
+                    if target.is_none() {
+                        self.mark_switches(&fresh, db);
+                    }
                 }
             }
             return Ok(());
@@ -1171,6 +1333,7 @@ impl App {
                 self.set_effort(e, db);
                 Ok(())
             }
+            Pick::Instructions(text) => self.edit_instructions(text, cfg),
             Pick::Nothing => {
                 self.mode = Mode::Menu;
                 Ok(())
@@ -1191,7 +1354,17 @@ impl App {
                 self.form = Default::default();
                 self.mode = self.previous;
                 self.notice = format!("Connected {label} · ctrl+x m to pick it");
-                if harness::find("claude", cfg.claude.path.as_deref()).is_some() {
+                if self.route == Provider::Direct {
+                    // Direct reaches the route itself, as ROUTE/MODEL.
+                    let fresh = config::load()?;
+                    self.select_route(
+                        Provider::Direct,
+                        None,
+                        Some(format!("{name}/{model}")),
+                        &fresh,
+                        db,
+                    )?;
+                } else if harness::find("claude", cfg.claude.path.as_deref()).is_some() {
                     let fresh = config::load()?;
                     let g = provider::Gateway::select(&fresh, &name, &model)?;
                     self.select_route(Provider::Claude, Some(g), None, &fresh, db)?;
@@ -1203,14 +1376,24 @@ impl App {
     /// What `job` runs in the terminal: the prompt goes to a private file
     /// for the editor first.
     pub fn begin_outside(&mut self, job: Suspend) -> Result<Outside> {
+        let dir = || -> Result<PathBuf> {
+            Ok(
+                PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?)
+                    .join("koyori"),
+            )
+        };
         Ok(match job {
             Suspend::Install(i) => Outside::Install(i),
             Suspend::Editor => {
-                let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR")?)
-                    .join("koyori");
-                let path = dir.join(format!("{}-{}.md", self.session, engine::id()));
+                let path = dir()?.join(format!("{}-{}.md", self.session, engine::id()));
                 std::fs::write(&path, self.draft.text())?;
                 Outside::Editor(path)
+            }
+            Suspend::Instructions(edit) => {
+                let file =
+                    dir()?.join(format!("{}-instructions-{}.md", self.session, engine::id()));
+                std::fs::write(&file, &edit.before)?;
+                Outside::Instructions { file, edit }
             }
         })
     }
@@ -1219,6 +1402,13 @@ impl App {
         match job {
             Outside::Install(_) => {
                 self.notice = result?;
+                Ok(())
+            }
+            Outside::Instructions { file, edit } => {
+                let text = std::fs::read_to_string(&file);
+                let _ = std::fs::remove_file(&file);
+                result?;
+                self.notice = edit.finish(&text?)?;
                 Ok(())
             }
             Outside::Editor(path) => {
@@ -1281,6 +1471,23 @@ impl App {
             }
             Sessions => {
                 self.menu = Menu::sessions(&db.sessions()?, &self.sessions);
+                self.overlay(Mode::Menu)
+            }
+            Overseers => {
+                self.cancel();
+                if self.mode != Mode::Overseers {
+                    let back = if self.mode == Mode::Draft {
+                        Mode::Draft
+                    } else {
+                        Mode::Normal
+                    };
+                    self.overseers.open(back);
+                    self.mode = Mode::Overseers;
+                }
+            }
+            Instructions => {
+                self.menu =
+                    Menu::instructions(cfg, &self.project, instructions::Role::of(self.depth));
                 self.overlay(Mode::Menu)
             }
             Permissions => {
@@ -1364,6 +1571,7 @@ impl App {
                     cfg,
                     (self.route, self.gateway.as_ref(), self.model.as_deref()),
                 );
+                self.mark_switches(cfg, db);
                 self.fetch_models(cfg);
                 self.overlay(Mode::Menu)
             }
@@ -1451,14 +1659,7 @@ impl App {
                         self.queue.push_back(text)
                     } else {
                         if self.route != Provider::Fake {
-                            let configured = (self.route == Provider::Claude)
-                                .then_some(cfg.claude.path.as_deref())
-                                .flatten();
-                            ensure!(
-                                harness::find(self.route.name(), configured).is_some(),
-                                "{} isn't installed · /connect installs it, /model picks another",
-                                self.route.label()
-                            );
+                            ensure!(self.route.ready(cfg), "{}", unready(self.route));
                             if self.options.is_none() {
                                 self.ask_trust(Some(Send));
                                 return Ok(());
@@ -1752,6 +1953,7 @@ impl App {
         }
         match self.mode {
             Agents => return self.agents_key(k, cfg, db),
+            Overseers => return self.overseers_key(k, cfg),
             Terminal => return self.terminal_key(k),
             Files => return self.file_key(k),
             Menu => return self.menu_key(k, cfg, db),

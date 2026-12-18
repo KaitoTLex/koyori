@@ -680,6 +680,9 @@ pub struct Info<'a> {
     pub title: String,
     pub threads: &'a [ThreadRow],
     pub slot: Option<usize>,
+    /// The instructions that go ahead of this thread's prompts: "shared +
+    /// project" (instructions::line).
+    pub instructions: Option<String>,
 }
 pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme::Palette) {
     let focused = side.focus == Pane::Right;
@@ -742,6 +745,13 @@ pub fn draw_right(f: &mut Frame, area: Rect, side: &mut Side, i: Info, p: &theme
     }
     if a.skip && a.lane != Lane::Plan {
         lines.push(Line::styled("⚠ skipping permission prompts", style(9)));
+    }
+    if let Some(set) = &i.instructions {
+        lines.push(Line::from(vec![
+            Span::styled("✎ ", style(theme::SECONDARY)),
+            Span::styled("instructions ", style(4)),
+            Span::styled(ui::fit(set, w.saturating_sub(15)), style(5)),
+        ]));
     }
     let mut heads: Vec<(usize, &'static str)> = vec![];
     let mut section = |lines: &mut Vec<Line<'static>>, name: &'static str, extra: String| {

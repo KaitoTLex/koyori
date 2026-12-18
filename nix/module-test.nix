@@ -30,6 +30,8 @@ assert (parse sample).gateways.demo.key.file == sample.gateways.demo.keyFile;
 assert (parse sample).vim && (parse sample).harness == "claude";
 assert rejects { settings.harness = "gemini"; };
 assert (parse {enable=true; settings.harness="dsh";}).harness == "dsh";
+assert (parse {enable=true; settings.harness="opencode";}).harness == "opencode";
+assert (parse {enable=true; settings.harness="direct";}).harness == "direct";
 assert (parse {enable=true; harnesses.claude.path="/run/demo";}).claude.path == "/run/demo";
 assert rejects { gateways.demo = {kind="chat";keyFile="/nix/store/unsafe";}; };
 assert rejects { settings.gateways.demo.key = "invalid"; };

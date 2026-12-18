@@ -17,6 +17,8 @@ struct Edit {
     id: String,
     thread: String,
     before: String,
+    /// An instructions text rather than the prompt.
+    file: Option<Box<instructions::Edit>>,
 }
 #[derive(Default)]
 pub struct Bridge {
@@ -27,7 +29,12 @@ pub struct Bridge {
     edit: Option<Edit>,
 }
 impl Bridge {
+    /// The prompt changed or the window moved: a prompt edit is stale. An
+    /// instructions text's edit doesn't depend on either.
     pub fn invalidate_edit(&mut self) {
+        if self.edit.as_ref().is_some_and(|e| e.file.is_some()) {
+            return;
+        }
         self.edit = None;
         if self.event.as_ref().is_some_and(|e| e["kind"] == "edit") {
             self.event = None;
@@ -70,6 +77,24 @@ impl Bridge {
         );
         self.post(json!({"kind":"jump","id":engine::id(),"path":path,"line":line}))
     }
+    /// Ask the parent editor to edit an instructions text, as it edits the
+    /// prompt; saving it there saves the file.
+    pub fn edit_file(&mut self, edit: instructions::Edit) -> Result<()> {
+        ensure!(
+            valid(&edit.before),
+            "Unsafe characters in {} · edit it with $EDITOR",
+            edit.name()
+        );
+        let id = engine::id();
+        self.post(json!({"kind":"edit","id":id,"text":edit.before,"name":edit.name()}))?;
+        self.edit = Some(Edit {
+            id,
+            thread: String::new(),
+            before: edit.before.clone(),
+            file: Some(Box::new(edit)),
+        });
+        Ok(())
+    }
 }
 fn valid(text: &str) -> bool {
     text.len() <= vim::LIMIT
@@ -90,6 +115,7 @@ impl App {
             id,
             thread: db.thread.clone(),
             before: self.draft.text().into(),
+            file: None,
         });
         Ok(())
     }
@@ -151,6 +177,21 @@ impl App {
                     return Err("invalid_args");
                 }
                 let e = b.edit.as_ref().filter(|e| e.id == id).ok_or("stale")?;
+                // An instructions text goes to its file, whatever the prompt does.
+                if let Some(file) = e.file.as_ref() {
+                    let saved = file.finish(&text);
+                    b.edit = None;
+                    return match saved {
+                        Ok(notice) => {
+                            self.notice = notice;
+                            Ok(json!({"state":"saved"}))
+                        }
+                        Err(e) => {
+                            self.notice = e.to_string();
+                            Err("storage")
+                        }
+                    };
+                }
                 if !ready || e.thread != thread || e.before != self.draft.text() {
                     b.edit = None;
                     return Err("stale");

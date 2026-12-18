@@ -823,7 +823,7 @@ impl Conn {
             if let Some((JSON, payload)) = self.take()? {
                 return Ok(serde_json::from_slice(&payload)?);
             }
-            ensure!(open, "koyori service closed the connection");
+            ensure!(open, CLOSED);
             ensure!(Instant::now() < end, "koyori service did not answer");
             poll_fds(&[self.stream.as_raw_fd()], 50);
         }
@@ -977,8 +977,30 @@ fn reconnecting(start: Instant) {
 type Refusal = (String, bool, usize);
 /// Attached: the connection and the session the window shows.
 type Attached = std::result::Result<(Conn, String), Refusal>;
-/// Attach to the service as one more window.
+const CLOSED: &str = "koyori service closed the connection";
+/// Attach to the service as one more window. A service from before windows
+/// sent their terminal's colors can't read a hello with them and hangs up:
+/// say hello without, so it answers (and is replaced as any other build).
 fn connect(
+    base: &Path,
+    launch: &Launch,
+    profile: &theme::Profile,
+    editor: &Option<host::Editor>,
+    reconnect: bool,
+) -> Result<Attached> {
+    match hello(base, launch, profile, editor, reconnect) {
+        Err(e) if e.to_string() == CLOSED && (profile.canvas, profile.text) != (None, None) => {
+            let plain = theme::Profile {
+                canvas: None,
+                text: None,
+                ..profile.clone()
+            };
+            hello(base, launch, &plain, editor, reconnect)
+        }
+        attached => attached,
+    }
+}
+fn hello(
     base: &Path,
     launch: &Launch,
     profile: &theme::Profile,
@@ -1014,8 +1036,10 @@ pub fn attach(
     mut launch: Launch,
     mut editor: Option<host::Editor>,
 ) -> Result<i32> {
+    // Its terminal's colors, asked before anything else reads the terminal.
+    let mut profile = theme::Profile::from_env();
+    let typed = probe::fill(&mut profile);
     ensure(base, state, editor.is_some())?;
-    let profile = theme::Profile::from_env();
     let (mut conn, session) = match connect(base, &launch, &profile, &editor, false)? {
         Ok(c) => c,
         Err((_, true, 0)) => {
@@ -1050,6 +1074,11 @@ pub fn attach(
     KITTY.store(kitty_keys(), std::sync::atomic::Ordering::Relaxed);
     let _restore = Restore;
     enter_tui()?;
+    // Keys typed while the terminal answered come first.
+    conn.stream.set_nonblocking(false)?;
+    for event in typed {
+        conn.send(&ToService::Event { event })?;
+    }
     let watch_tty = unsafe { libc::isatty(0) } == 1;
     let mut stdout = io::stdout();
     loop {
@@ -1228,6 +1257,15 @@ mod tests {
         for job in [
             input::Outside::Editor("/run/koyori/p.md".into()),
             input::Outside::Install(2),
+            input::Outside::Instructions {
+                file: "/run/koyori/p-instructions.md".into(),
+                edit: Box::new(instructions::Edit {
+                    text: instructions::Text::Project(instructions::Role::Agent, "/p/app".into()),
+                    path: "/c/projects/app-12345678/agents.md".into(),
+                    dir: "/c".into(),
+                    before: "<!-- template -->\n".into(),
+                }),
+            },
         ] {
             let FromService::Job { job: back } = round(&FromService::Job { job: job.clone() })
             else {

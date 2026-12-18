@@ -11,6 +11,12 @@ pub struct Config {
     pub mono: bool,
     pub remote_interrupt: bool,
     pub remote_todo: bool,
+    /// The control actions `prompt` and `answer`: send to a session's
+    /// orchestrator and read its answers from a script.
+    pub remote_prompt: bool,
+    /// Where the instructions sent ahead of prompts live (instructions.rs);
+    /// None is `instructions/` in the config folder.
+    pub instructions_dir: Option<PathBuf>,
     /// Full Vim editing in the prompt (operators, registers, Visual). Off by
     /// default, on by default inside Vim or Neovim.
     pub vim: bool,
@@ -43,6 +49,8 @@ struct Layer {
     mono: Option<bool>,
     remote_interrupt: Option<bool>,
     remote_todo: Option<bool>,
+    remote_prompt: Option<bool>,
+    instructions_dir: Option<PathBuf>,
     vim: Option<bool>,
     harness: Option<String>,
     theme: Option<String>,
@@ -135,7 +143,7 @@ pub fn load_for(p: &theme::Profile) -> Result<Config> {
 /// Running in a Neovim terminal or Vim's `:terminal`: Vim editing is the
 /// default and the prompt keeps to Vim's keys (see App::vim_profile).
 pub fn inside_vim() -> bool {
-    std::env::var_os("NVIM").is_some() || std::env::var_os("VIM_TERMINAL").is_some()
+    theme::in_neovim() || std::env::var_os("VIM_TERMINAL").is_some()
 }
 fn no_color() -> bool {
     std::env::var_os("NO_COLOR").is_some()
@@ -187,6 +195,8 @@ fn build(layers: Vec<Layer>, vim: bool, no_color: bool) -> Result<Config> {
         (" P", Project),
         // Not `s`: with vim = true, `ss` sends and `sn` adds a newline.
         (" S", Sessions),
+        (" O", Overseers),
+        (" I", Instructions),
         (" X", Nuke),
         (" ?", Help),
         (" q", Quit),
@@ -223,6 +233,13 @@ fn build(layers: Vec<Layer>, vim: bool, no_color: bool) -> Result<Config> {
         if let Some(v) = layer.remote_todo {
             c.remote_todo = v;
         }
+        if let Some(v) = layer.remote_prompt {
+            c.remote_prompt = v;
+        }
+        if let Some(d) = layer.instructions_dir {
+            ensure!(d.is_absolute(), "instructions_dir must be an absolute path");
+            c.instructions_dir = Some(d);
+        }
         if let Some(v) = layer.mono {
             c.mono = v
         }
@@ -232,12 +249,9 @@ fn build(layers: Vec<Layer>, vim: bool, no_color: bool) -> Result<Config> {
         if let Some(h) = layer.harness {
             c.harness = match h.as_str() {
                 "auto" => None,
-                "fake" => Some(Provider::Fake),
-                "claude" => Some(Provider::Claude),
-                "agy" => Some(Provider::Agy),
-                "codex" => Some(Provider::Codex),
-                "dsh" => Some(Provider::Dsh),
-                _ => anyhow::bail!("harness must be auto, claude, agy, codex, dsh or fake"),
+                name => Some(Provider::named(name).context(
+                    "harness must be auto, direct, opencode, dsh, claude, codex, agy or fake",
+                )?),
             }
         }
         if let Some(map) = layer.base16 {
@@ -328,7 +342,7 @@ fn build(layers: Vec<Layer>, vim: bool, no_color: bool) -> Result<Config> {
 pub fn tester() -> Result<()> {
     use event::{KeyCode as K, KeyModifiers as M};
     let cfg = load()?;
-    let embedded = env::var_os("NVIM").is_some();
+    let embedded = theme::in_neovim();
     terminal::enable_raw_mode()?;
     // Negotiate keys exactly as the app does, so this shows what it receives.
     let kitty = kitty_keys();

@@ -24,12 +24,16 @@ send(type='result', session_id=native, subtype='success', result='ok')
 '''
 # $EDITOR for Ctrl-X e: replaces the prompt file.
 EDITOR = '#!/bin/sh\nprintf "from the editor" > "$1"\n'
+# A window asks a terminal known to answer for its colors (src/probe.rs).
+QUERY = b'\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b[c'
+SHIGURE = b'\x1b]11;rgb:1d1d/1a1a/1b1b\x1b\\\x1b]10;rgb:dbdb/d1d1/caca\x1b\\\x1b[?62;52c'
 
 
 class Window:
-    """One `koyori` in a PTY: a client of the service."""
-    def __init__(self, home, env, folder, width=150, args=()):
-        self.home, self.env, self.folder = home, env, folder
+    """One `koyori` in a PTY: a client of the service. `answer` is what its
+    terminal replies when asked for its colors."""
+    def __init__(self, home, env, folder, width=150, args=(), answer=None):
+        self.home, self.env, self.folder, self.answer = home, env, folder, answer
         self.master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, width, 0, 0))
         def child():
@@ -53,6 +57,9 @@ class Window:
                     return
                 self.out.extend(b)
                 self.screen.feed(b)
+                if self.answer and QUERY in self.out:
+                    os.write(self.master, self.answer)
+                    self.answer = None
 
     def keys(self, data):
         os.write(self.master, data)
@@ -131,6 +138,23 @@ def service(home):
         assert sorted(x['session'] for x in listed) == ['alpha', 'beta'] and len({x['instance'] for x in listed}) == 1, listed
         assert status(env, 'alpha')['service'] is True
         print('PASS a window in another repo joins the same service; ls sees both sessions')
+
+        # A window in a terminal that tells its colors (kitty with Shigure's)
+        # gets its panels placed from them; the service draws the others with
+        # their own.
+        c = Window(home, dict(env, TERM='xterm-kitty'), beta, answer=SHIGURE)
+        windows.append(c)
+        c.see('Ask anything')
+        until(lambda: b'48;2;66;65;65' in c.out, 'the prompt a step from the told background')
+        b.see('Ask anything', keys=b'x\x7f')
+        assert c.out.count(QUERY) == 1 and QUERY not in b.out, (c.out[-300:], b.out[-300:])
+        assert b'48;5;237' in b.out and b'48;2;66;65;65' not in b.out, b.out[-600:]
+        c.keys(b'\x1b')
+        time.sleep(.3)
+        c.keys(b' q')
+        assert c.done()[0] == 0
+        windows.remove(c)
+        print('PASS a window asks its terminal for its colors; each window is drawn with its own')
 
         # Quitting a window never stops work: no question, the turn goes on.
         a.see('slow one', keys=b'slow one\r')

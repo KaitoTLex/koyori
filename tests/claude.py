@@ -1,8 +1,10 @@
 """Offline black-box tests. No inherited config or provider paths."""
-import os, sys, subprocess, tempfile, json, socket, select, time, sqlite3, termios, fcntl, struct
+import os, re, sys, subprocess, tempfile, json, socket, select, time, sqlite3, termios, fcntl, struct
 from pathlib import Path
 
 binary = os.path.abspath(sys.argv[1])
+def shown(word, out):  # a card row may end inside the word: allow cursor moves and colors
+    return re.search(rb'(?:\x1b\[[0-9;?]*[A-Za-z])*'.join(re.escape(bytes([c])) for c in word), out)
 with tempfile.TemporaryDirectory(dir=os.getenv('KOYORI_TEST_TMP')) as tmp:
     home = Path(tmp)
     env = dict(HOME=tmp, XDG_RUNTIME_DIR=tmp, PATH=tmp, TERM='xterm', KOYORI_SESSION='wire')
@@ -136,7 +138,7 @@ send(type='result',session_id='sid',subtype='success',result='streamed',usage=di
         for i in range(2,10):
             keys(b'j');s=wait(page=i)
             if s['reviewed']:break
-        wait(reviewed=True);assert b'TAILMARK' in output
+        wait(reviewed=True);assert shown(b'TAILMARK',output)
         keys(b'A');wait(mode='Decision');keys(b'y');wait(turns=10,last='completed')
         keys(b'duplicate\r');wait(turns=11,last='failed')
         keys(b'cancel\r');wait(approvals=1);keys(b'\x18r');wait(mode='Review');(home/'cancel').touch();wait(approvals=0,mode='Insert',last='completed')
@@ -222,7 +224,10 @@ print(json.dumps(dict(type='result',session_id='routed',subtype='success',result
     proc=start('fake')
     try:
         wait(route='fake');keys(b'\x18m');wait(mode='Model')
-        rows=['CLI login \u00b7 default model','sonnet','opus','haiku','opusplan','lab / chosen','lab / second','All lab models\u2026','Fake','Connect\u2026']
+        # Every harness is listed: the ones missing last, with their installers.
+        # Direct first: Claude Code's login and the route as its backends.
+        rows=['Direct \u00b7 default model','claude/default','claude/sonnet','claude/opus','claude/haiku','lab/chosen','lab/second',
+              'CLI login \u00b7 default model','sonnet','opus','haiku','opusplan','lab / chosen','lab / second','All lab models\u2026','Fake','Connect\u2026','OpenCode','DeepSeek Harness','Codex','Antigravity']
         wait(menu=dict(filter='',selected='Fake',rows=rows))
         keys(b'\x1b[A');keys(b'\x1b[A');keys(b'\x1b[A');wait(menu=dict(filter='',selected='lab / chosen',rows=rows))
         keys(b'\x1b[B');wait(menu=dict(filter='',selected='lab / second',rows=rows))
@@ -251,7 +256,8 @@ print(json.dumps(dict(type='result',session_id='t1',subtype='success',result='ok
     env['KOYORI_SESSION']='trust'
     proc=start(None,trust=False)
     try:
-        wait(route='claude',trusted=False,mode='Insert')
+        # Direct leads the boot order, on the installed Claude Code as its model pipe.
+        wait(route='direct',trusted=False,mode='Insert')
         keys(b'hello\r');wait(mode='Confirm',ask='Trust',turns=0)
         keys(b'n');wait(mode='Insert',draft_bytes=5,turns=0);assert not (home/'trusted-call').exists()
         keys(b'\r');wait(mode='Confirm',ask='Trust');keys(b'y')
@@ -259,8 +265,8 @@ print(json.dumps(dict(type='result',session_id='t1',subtype='success',result='ok
         assert (home/'trusted-call').read_text()=='hello'
         assert (home/'.local/state/koyori/trusted').read_text().splitlines()==[str(Path(tmp).resolve())]
         keys(b'\x03');wait(draft_bytes=0);keys(b'\x03');assert proc.wait(2)==0
-        proc=start(None,trust=False);wait(route='claude',trusted=True)
+        proc=start(None,trust=False);wait(route='direct',trusted=True)
         keys(b'\x03\x03');assert proc.wait(2)==0
-        print('PASS auto-detected Claude, trust asked once per folder, Ctrl-C twice quits')
+        print('PASS Direct on an auto-detected Claude, trust asked once per folder, Ctrl-C twice quits')
     finally:
         if proc.poll() is None:proc.terminate();proc.wait(2)

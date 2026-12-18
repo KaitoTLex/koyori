@@ -337,6 +337,19 @@ impl Store {
     pub fn native(&self, key: &str) -> Result<Option<String>> {
         Self::resume(&self.db, &self.thread, key)
     }
+    /// The key (harness, executable, route, model) of the CLI session this
+    /// thread was last pinned to, if any.
+    pub fn native_key(&self) -> Result<Option<String>> {
+        let last: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM events WHERE thread=? AND kind='native' ORDER BY seq DESC LIMIT 1",
+                [&self.thread],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(last.and_then(|b| b.split_once('\n').map(|(k, _)| k.to_owned())))
+    }
     fn resume(db: &Connection, thread: &str, key: &str) -> Result<Option<String>> {
         let last:Option<String>=db.query_row("SELECT body FROM events WHERE thread=? AND kind='native' ORDER BY seq DESC LIMIT 1",[thread],|r|r.get(0)).optional()?;
         if let Some((route, pinned)) = db
@@ -358,13 +371,24 @@ impl Store {
                 .map(str::to_owned)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Claude session mismatch: restore route/model or open a new thread"
+                        "this thread's session belongs to another harness, executable, route or model · pick the harness again in /model to continue in a new thread"
                     )
                 })
         })
         .transpose()
     }
     pub fn record(&mut self, kind: &str, text: &str) -> Result<()> {
+        self.record_with(kind, text, None).map(drop)
+    }
+    /// `record`, keeping a control request's receipt (session, request ID,
+    /// canonical request) in the same transaction; it names the event's
+    /// thread, turn and sequence, and is returned.
+    fn record_with(
+        &mut self,
+        kind: &str,
+        text: &str,
+        receipt: Option<(&str, &str, &str)>,
+    ) -> Result<Option<serde_json::Value>> {
         let start = kind == "turn.started";
         ensure!(start != self.live(), "busy or no active turn");
         let mut next = if start {
@@ -399,17 +423,30 @@ impl Store {
             )?;
         }
         ensure!(tx.execute("INSERT INTO events(thread,turn,kind,body) SELECT id,?,?,? FROM threads WHERE id=? AND epoch=?",params![t.id,kind,text,self.thread,self.epoch])?==1,"not owner");
+        let seq = tx.last_insert_rowid();
         tx.execute("INSERT INTO turns VALUES(?,?,last_insert_rowid(),?,?,?) ON CONFLICT(id) DO UPDATE SET answer=excluded.answer,state=excluded.state",params![t.id,self.thread,t.prompt,t.answer,t.state])?;
         observe::project(&tx, &self.thread, &t, kind, text)?;
         if start {
             tx.execute("DELETE FROM work_drafts WHERE thread=?", [&self.thread])?;
         }
+        let kept = match receipt {
+            Some((session, request, canonical)) => {
+                let response = serde_json::json!({"state":"sent","thread":self.thread,"turn":t.id,"seq":seq.to_string()});
+                tx.execute("DELETE FROM receipts WHERE expires<=unixepoch()", [])?;
+                tx.execute(
+                    "INSERT INTO receipts VALUES(?,?,?,?,unixepoch()+86400)",
+                    params![session, request, canonical, response.to_string()],
+                )?;
+                Some(response)
+            }
+            None => None,
+        };
         tx.commit()?;
         if !start {
             self.history.pop();
         }
         self.history.push(t);
-        Ok(())
+        Ok(kept)
     }
     pub fn send(&mut self, text: &str) -> Result<()> {
         ensure!(!self.held()?, "Gate pending: review Inbox");

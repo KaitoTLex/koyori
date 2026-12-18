@@ -36,6 +36,16 @@ pub const COMMANDS: &[(Action, &str, &str)] = &[
     ),
     (Project, "project", "Open another project (repo)"),
     (Sessions, "sessions", "Sessions: switch live, or start one"),
+    (
+        Overseers,
+        "overseers",
+        "Every project's orchestrator: prompt them, open folders",
+    ),
+    (
+        Instructions,
+        "instructions",
+        "Instructions sent ahead of orchestrators' and agents' prompts",
+    ),
     (Sidebar, "sidebar", "Show or hide the side panes"),
     (PaneLeft, "", "Inbox and threads pane"),
     (PaneRight, "", "Session info pane"),
@@ -130,6 +140,8 @@ pub enum Pick {
     NewAgent(&'static str),
     /// A reasoning effort; None leaves it to the CLI.
     Effort(Option<String>),
+    /// One of the instructions texts, to edit.
+    Instructions(instructions::Text),
     Nothing,
 }
 #[derive(Clone)]
@@ -177,6 +189,7 @@ pub enum Kind {
     NewAgent,
     Effort,
     Sessions,
+    Instructions,
 }
 #[derive(Default)]
 pub struct Menu {
@@ -190,6 +203,13 @@ pub struct Menu {
     pub custom: Option<(Provider, Option<String>)>,
     /// Status under the title, e.g. "Loading catalog…".
     pub note: String,
+    /// The thread has a CLI session, and the harnesses it can't serve: their
+    /// rows, also those listed later, say "new thread" (Model).
+    pub pinned: bool,
+    pub fresh: Vec<Provider>,
+    /// Direct's backends listed in the menu, which take the models their
+    /// catalogs list (Model).
+    pub direct: Vec<String>,
 }
 pub enum Outcome {
     Stay,
@@ -197,7 +217,7 @@ pub enum Outcome {
     Choose(Pick),
 }
 /// How long ago `at` (milliseconds since the epoch) was: "now", "5m ago".
-fn ago(at: i64) -> String {
+pub fn ago(at: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
@@ -228,6 +248,7 @@ impl Menu {
             Kind::NewAgent => "Add an agent",
             Kind::Effort => "Effort",
             Kind::Sessions => "Sessions",
+            Kind::Instructions => "Instructions",
         }
     }
     /// Keep the "use what I typed" row in step with the filter.
@@ -289,6 +310,17 @@ impl Menu {
                 Pick::Custom(typed.to_owned()),
             )
         });
+    }
+    /// Insert rows that arrived late at `at`, keeping the highlighted row
+    /// where it is when they land above it.
+    fn insert(&mut self, at: usize, new: Vec<Item>) {
+        let shift = new.len();
+        let above = self.filter.is_empty() && self.cursor().is_some_and(|c| c >= at);
+        self.items.splice(at..at, new);
+        if above {
+            self.selected += shift;
+        }
+        self.sync_custom();
     }
     /// Rows to draw: sections only while unfiltered; a filter ranks names
     /// starting with it first, then names containing it, then the rest.
@@ -435,87 +467,32 @@ impl Menu {
             if on { "current" } else { "" }
         };
         let mut items = vec![];
-        let claude = harness::find("claude", cfg.claude.path.as_deref());
-        items.push(Item::section("Claude Code"));
-        match &claude {
-            Some(path) => {
-                let default = cfg.claude.model.as_deref().unwrap_or("default model");
-                items.push(
-                    Item::new(
-                        format!("CLI login · {default}"),
-                        harness::short(path),
-                        Pick::Model(Provider::Claude, None, None),
-                    )
-                    .hint(mark(Provider::Claude, None, None)),
-                );
-                for (alias, about) in catalog::CLAUDE {
-                    items.push(
-                        Item::new(
-                            *alias,
-                            *about,
-                            Pick::Model(Provider::Claude, None, Some(alias.to_string())),
-                        )
-                        .hint(mark(Provider::Claude, None, Some(alias))),
-                    );
-                }
-                if let Some(m) = model.filter(|m| {
-                    now == Provider::Claude
-                        && gateway.is_none()
-                        && !catalog::CLAUDE.iter().any(|a| a.0 == *m)
-                }) {
-                    items.push(
-                        Item::new(
-                            m,
-                            "custom",
-                            Pick::Model(Provider::Claude, None, Some(m.into())),
-                        )
-                        .hint("current"),
-                    );
-                }
-                let mut titled = false;
-                for (name, route) in &cfg.gateways {
-                    if route.compatibility("claude") == "unsupported" {
-                        continue;
-                    }
-                    if !std::mem::replace(&mut titled, true) {
-                        items.push(Item::section("Gateways through Claude Code"));
-                    }
-                    for m in route.declared_models() {
-                        items.push(
-                            Item::new(
-                                format!("{name} / {m}"),
-                                "gateway",
-                                Pick::Model(Provider::Claude, Some(name.clone()), Some(m.clone())),
-                            )
-                            .hint(mark(
-                                Provider::Claude,
-                                Some(name),
-                                Some(m),
-                            )),
-                        );
-                    }
-                    items.push(Item::new(
-                        format!("All {name} models…"),
-                        "browse the full list, add or remove",
-                        Pick::Catalog(name.clone()),
-                    ));
-                }
+        let mut missing = vec![];
+        let mut direct = vec![];
+        // Every harness in boot order, each with its models.
+        for p in Provider::BOOT {
+            if p == Provider::Direct {
+                direct = Self::direct(&mut items, cfg, &mark);
+                continue;
             }
-            None => items.push(Item::new(
-                "Not installed",
-                "Connect… installs it",
-                Pick::Action(Connect),
-            )),
-        }
-        for (p, login) in [
-            (Provider::Codex, "ChatGPT login"),
-            (Provider::Agy, "Google login"),
-            (Provider::Dsh, "DeepSeek key"),
-        ] {
-            let Some(path) = harness::find(p.name(), None) else {
+            let configured = (p == Provider::Claude)
+                .then_some(cfg.claude.path.as_deref())
+                .flatten();
+            let Some(path) = harness::find(p.name(), configured) else {
+                missing.push(p);
                 continue;
             };
             items.push(Item::section(p.label()));
+            if p == Provider::Claude {
+                Self::claude(&mut items, cfg, &path, &mark, current);
+                continue;
+            }
+            let login = match p {
+                Provider::OpenCode => "config",
+                Provider::Dsh => "DeepSeek key",
+                Provider::Codex => "ChatGPT login",
+                _ => "Google login",
+            };
             items.push(
                 Item::new(
                     format!("{login} · default model"),
@@ -533,22 +510,6 @@ impl Menu {
                 items.push(Item::new(id.clone(), about, Pick::Model(p, None, Some(id))).hint(hint));
             }
         }
-        if target.is_none() {
-            let others: Vec<_> = harness::scan(cfg)
-                .into_iter()
-                .filter(|(k, found)| !k.adapter && found.is_some())
-                .collect();
-            if !others.is_empty() {
-                items.push(Item::section("Found, not supported yet"));
-                for (k, path) in others {
-                    items.push(Item::new(
-                        k.label,
-                        harness::short(&path.unwrap_or_default()),
-                        Pick::Nothing,
-                    ));
-                }
-            }
-        }
         items.push(Item::section("Other"));
         items.push(
             Item::new(
@@ -564,20 +525,39 @@ impl Menu {
                 "install a harness or add an API provider",
                 Pick::Action(Connect),
             ));
+            if !missing.is_empty() {
+                items.push(Item::section("Not installed · enter installs"));
+            }
+            for p in missing {
+                let i = harness::KNOWN.iter().position(|k| k.name == p.name());
+                items.push(
+                    Item::new(
+                        p.label(),
+                        "not installed",
+                        i.map_or(Pick::Nothing, Pick::Harness),
+                    )
+                    .hint("install"),
+                );
+            }
         }
+        // A typed ID goes to this harness, or the first CLI installed (then
+        // Direct, whose IDs name their backend).
+        let typed = match now {
+            Provider::Fake => Provider::BOOT
+                .into_iter()
+                .filter(|p| *p != Provider::Direct)
+                .chain([Provider::Direct])
+                .find(|p| p.ready(cfg))
+                .unwrap_or(Provider::Claude),
+            p => p,
+        };
         let mut menu = Self {
             kind: Kind::Model,
             items,
             target,
-            custom: Some((
-                if now == Provider::Fake {
-                    Provider::Claude
-                } else {
-                    now
-                },
-                None,
-            )),
-            note: "type any model ID to use it".into(),
+            custom: Some((typed, None)),
+            note: "enter applies from the next turn · type any model ID to use it".into(),
+            direct,
             ..Default::default()
         };
         menu.selected = menu
@@ -588,6 +568,158 @@ impl Menu {
             .unwrap_or(0);
         menu
     }
+    /// Direct's rows, a group per backend: the models known without asking
+    /// anyone; catalogs add more (add_direct). Returns the backends listed.
+    fn direct(
+        items: &mut Vec<Item>,
+        cfg: &config::Config,
+        mark: &impl Fn(Provider, Option<&str>, Option<&str>) -> &'static str,
+    ) -> Vec<String> {
+        let backends = direct::backends(cfg);
+        if backends.is_empty() {
+            return vec![];
+        }
+        items.push(Item::section("Direct · koyori's own agent"));
+        let default = direct::default_model(cfg);
+        items.push(
+            Item::new(
+                "Direct · default model",
+                default.as_deref().unwrap_or("pick a model below"),
+                Pick::Model(Provider::Direct, None, None),
+            )
+            .hint(mark(Provider::Direct, None, None)),
+        );
+        let known = direct::models(cfg);
+        let mut names = vec![];
+        for b in &backends {
+            items.push(Item::section(&format!("Direct · {} · {}", b.name, b.label)));
+            for (id, about) in known
+                .iter()
+                .filter(|(id, _)| id.split_once('/').is_some_and(|(n, _)| n == b.name))
+            {
+                items.push(
+                    Item::new(
+                        id.clone(),
+                        about.clone(),
+                        Pick::Model(Provider::Direct, None, Some(id.clone())),
+                    )
+                    .hint(mark(Provider::Direct, None, Some(id))),
+                );
+            }
+            names.push(b.name.clone());
+        }
+        names
+    }
+    /// Models a Direct backend's catalog lists, at the end of its group.
+    pub fn add_direct(&mut self, backend: &str, rows: &[catalog::Entry]) {
+        if !self.direct.iter().any(|d| d == backend) {
+            return;
+        }
+        let head = format!("Direct · {backend} · ");
+        let Some(start) = self
+            .items
+            .iter()
+            .position(|i| i.section && i.label.starts_with(&head))
+        else {
+            return;
+        };
+        let end = self.items[start + 1..]
+            .iter()
+            .position(|i| i.section)
+            .map_or(self.items.len(), |k| start + 1 + k);
+        let have: Vec<String> = self.items.iter().map(|i| i.label.clone()).collect();
+        let hint = if self.fresh.contains(&Provider::Direct) {
+            "new thread"
+        } else {
+            ""
+        };
+        let new: Vec<Item> = rows
+            .iter()
+            .map(|e| (format!("{backend}/{}", e.id), e))
+            .filter(|(id, _)| catalog::valid(id) && !have.contains(id))
+            .map(|(id, e)| {
+                let detail = e.context.map_or_else(
+                    || format!("listed by {backend}"),
+                    |c| format!("{}k context", c / 1000),
+                );
+                Item::new(
+                    id.clone(),
+                    detail,
+                    Pick::Model(Provider::Direct, None, Some(id)),
+                )
+                .hint(hint)
+            })
+            .collect();
+        self.insert(end, new);
+    }
+    /// Claude Code's rows: its CLI login and aliases, then the gateways it
+    /// reaches with their declared models.
+    fn claude(
+        items: &mut Vec<Item>,
+        cfg: &config::Config,
+        path: &Path,
+        mark: &impl Fn(Provider, Option<&str>, Option<&str>) -> &'static str,
+        current: (Provider, Option<&provider::Gateway>, Option<&str>),
+    ) {
+        let (now, gateway, model) = current;
+        let default = cfg.claude.model.as_deref().unwrap_or("default model");
+        items.push(
+            Item::new(
+                format!("CLI login · {default}"),
+                harness::short(path),
+                Pick::Model(Provider::Claude, None, None),
+            )
+            .hint(mark(Provider::Claude, None, None)),
+        );
+        for (alias, about) in catalog::CLAUDE {
+            items.push(
+                Item::new(
+                    *alias,
+                    *about,
+                    Pick::Model(Provider::Claude, None, Some(alias.to_string())),
+                )
+                .hint(mark(Provider::Claude, None, Some(alias))),
+            );
+        }
+        if let Some(m) = model.filter(|m| {
+            now == Provider::Claude
+                && gateway.is_none()
+                && !catalog::CLAUDE.iter().any(|a| a.0 == *m)
+        }) {
+            items.push(
+                Item::new(
+                    m,
+                    "custom",
+                    Pick::Model(Provider::Claude, None, Some(m.into())),
+                )
+                .hint("current"),
+            );
+        }
+        let mut titled = false;
+        for (name, route) in &cfg.gateways {
+            if route.compatibility("claude") == "unsupported" {
+                continue;
+            }
+            if !std::mem::replace(&mut titled, true) {
+                items.push(Item::section("Gateways through Claude Code"));
+            }
+            for m in route.declared_models() {
+                items.push(
+                    Item::new(
+                        format!("{name} / {m}"),
+                        "gateway",
+                        Pick::Model(Provider::Claude, Some(name.clone()), Some(m.clone())),
+                    )
+                    .hint(mark(Provider::Claude, Some(name), Some(m))),
+                );
+            }
+            items.push(Item::new(
+                format!("All {name} models…"),
+                "browse the full list, add or remove",
+                Pick::Catalog(name.clone()),
+            ));
+        }
+    }
     /// A gateway's full catalog; rows arrive from catalog::Fetch.
     pub fn catalog(route: &str, target: Option<usize>, current: Option<&str>) -> Self {
         Self {
@@ -596,8 +728,7 @@ impl Menu {
             target,
             custom: Some((Provider::Claude, Some(route.into()))),
             note: format!("{route} · enter uses · ctrl+d removes · type an ID to add it"),
-            filter: String::new(),
-            selected: 0,
+            ..Default::default()
         }
         .with_current(current)
     }
@@ -675,10 +806,10 @@ impl Menu {
                     detail,
                     Pick::Model(Provider::Claude, Some(route.into()), Some(e.id)),
                 )
+                .hint(if self.pinned { "new thread" } else { "" })
             })
             .collect();
-        self.items.splice(at..at, new);
-        self.sync_custom();
+        self.insert(at, new);
     }
     /// Models a harness CLI listed, under its section.
     pub fn add_harness(&mut self, p: Provider, rows: Vec<catalog::Entry>) {
@@ -690,6 +821,11 @@ impl Menu {
             return;
         };
         let have: Vec<String> = self.items.iter().map(|i| i.label.clone()).collect();
+        let hint = if self.fresh.contains(&p) {
+            "new thread"
+        } else {
+            ""
+        };
         let new: Vec<Item> = rows
             .into_iter()
             .filter(|e| catalog::valid(&e.id) && !have.contains(&e.id))
@@ -699,10 +835,10 @@ impl Menu {
                     "listed by the CLI",
                     Pick::Model(p, None, Some(e.id)),
                 )
+                .hint(hint)
             })
             .collect();
-        self.items.splice(at + 1..at + 1, new);
-        self.sync_custom();
+        self.insert(at + 1, new);
     }
     /// Roster agents for `@agent task`.
     pub fn dispatch(cfg: &config::Config) -> Self {
@@ -818,6 +954,46 @@ impl Menu {
             ..Default::default()
         }
     }
+    /// The four instructions texts that apply in `project`, each with what it
+    /// sends now; `role` (this thread's) comes first.
+    pub fn instructions(cfg: &config::Config, project: &Path, role: instructions::Role) -> Self {
+        use instructions::{Role, Text};
+        let dir = instructions::dir(cfg);
+        let mut items = vec![];
+        let roles = match role {
+            Role::Orchestrator => [Role::Orchestrator, Role::Agent],
+            Role::Agent => [Role::Agent, Role::Orchestrator],
+        };
+        let row = |text: Text| {
+            let (detail, hint) = match &dir {
+                Ok(d) => {
+                    let path = text.path(d);
+                    (harness::short(&path), instructions::load(&path).describe())
+                }
+                Err(e) => (e.to_string(), String::new()),
+            };
+            Item::new(text.label(), detail, Pick::Instructions(text)).hint(hint)
+        };
+        items.push(Item::section("Every project"));
+        for r in roles {
+            items.push(row(Text::Shared(r)));
+        }
+        if !project.as_os_str().is_empty() {
+            items.push(Item::section(&format!(
+                "This project · {}",
+                harness::short(project)
+            )));
+            for r in roles {
+                items.push(row(Text::Project(r, project.to_owned())));
+            }
+        }
+        Self {
+            kind: Kind::Instructions,
+            items,
+            note: "sent ahead of every prompt · enter edits · <!-- comments --> stay out".into(),
+            ..Default::default()
+        }
+    }
     /// Effort levels for this thread, the current one marked.
     pub fn effort(current: Option<&str>, harness: Provider) -> Self {
         let mut items = vec![Item::section("How hard the agent thinks · ctrl+t cycles")];
@@ -839,10 +1015,14 @@ impl Menu {
             );
         }
         let note = match harness {
+            Provider::Direct => {
+                "Direct passes it to the model: --effort, reasoning effort or a thinking budget"
+            }
             Provider::Claude => "Claude Code takes it as --effort",
             Provider::Codex => "Codex gets the nearest level the model offers",
             Provider::Agy => "Antigravity gets the nearest thinking level it offers",
             Provider::Dsh => "DeepSeek Harness gets the nearest reasoning level it offers",
+            Provider::OpenCode => "OpenCode gets the nearest effort variant its model offers",
             Provider::Fake => "the Fake harness ignores it",
         };
         let selected = current
@@ -859,26 +1039,20 @@ impl Menu {
     /// Harnesses for a new roster agent.
     pub fn new_agent(cfg: &config::Config) -> Self {
         let mut items = vec![Item::section("Harness")];
-        for (name, label) in [
-            ("claude", "Claude Code"),
-            ("codex", "Codex"),
-            ("agy", "Antigravity"),
-            ("dsh", "DeepSeek Harness"),
-            ("fake", "Fake (offline)"),
-        ] {
-            let found = name == "fake"
-                || harness::find(
-                    name,
-                    (name == "claude")
-                        .then_some(cfg.claude.path.as_deref())
-                        .flatten(),
-                )
-                .is_some();
-            items.push(Item::new(label, name, Pick::NewAgent(name)).hint(if found {
-                "installed"
-            } else {
-                "not installed"
-            }));
+        for p in Provider::BOOT.into_iter().chain([Provider::Fake]) {
+            let (name, label) = match p {
+                Provider::Fake => ("fake", "Fake (offline)"),
+                Provider::Direct => ("direct", "Direct (koyori's own agent)"),
+                p => (p.name(), p.label()),
+            };
+            items.push(Item::new(label, name, Pick::NewAgent(name)).hint(
+                match (p.ready(cfg), p) {
+                    (true, Provider::Direct) => "ready",
+                    (true, _) => "installed",
+                    (false, Provider::Direct) => "no backend",
+                    (false, _) => "not installed",
+                },
+            ));
         }
         Self {
             kind: Kind::NewAgent,
@@ -898,7 +1072,7 @@ impl Menu {
             };
             items.push(Item::new(k.label, detail, Pick::Harness(i)).hint(hint));
         }
-        items.push(Item::section("API providers · used through Claude Code"));
+        items.push(Item::section("API providers · for Direct and Claude Code"));
         for (i, p) in PROVIDERS.iter().enumerate() {
             let connected = cfg.gateways.contains_key(p.id);
             items.push(
